@@ -1,0 +1,746 @@
+# Collaborative text editor: architectural analysis
+
+Status, 2026-12-16: M0 to M4 are implemented (`crdt-core`, `conformance`, and the operation log in `server`). Everything else is a proposal.
+
+Claims in this document carry one of four labels where the difference matters:
+
+- **Proven**: follows from an argument given here or in a cited paper, under stated assumptions.
+- **Checked**: I ran a throwaway model and report exactly what it covered.
+- **Estimate**: arithmetic from stated inputs, not a measurement.
+- **Target**: a goal with no evidence yet.
+
+## 0. Starting point
+
+There was no existing repository when this was written. A search of this machine found only unrelated Spring tutorial projects, so this is a new design.
+
+Toolchain on this machine (Apple M1, 8 cores, 8 GB RAM):
+
+| Need | Found | Consequence |
+|---|---|---|
+| Java 17 | JDK 22 and 25 only | Compile with `--release 17`; CI runs tests on a real JDK 17 |
+| Maven | Not installed | Use the Maven Wrapper, no global install needed |
+| Docker | Compose v5.1.0 present, daemon not running | Start Docker Desktop before the PostgreSQL and Redis milestones |
+| Load tool | None | Custom Node harness (section 8.4) |
+| RAM | 8 GB | Two JVMs, PostgreSQL, Redis and the load generator will compete; results must say so |
+
+Version findings that affect the plan:
+
+- **Spring Boot**: open-source support for 3.5 ended 2026-06-30, and 4.0 ends 2026-12-31. Use **4.1.x** (supported to 2027-07-31). 4.2.0 is only weeks old. Both keep Java 17 as the baseline.
+- **jqwik versus JUnit**: Boot 4.1 manages JUnit 6, while jqwik's engine is built on JUnit Platform 1.x. The CRDT module therefore must not inherit Boot's dependency management. It should not depend on Spring anyway, so the module boundary solves this.
+- **jqwik policy**: from 1.10 the maintainers state that the project is not meant to be used by AI coding agents, and its runtime output is designed to interfere with them. Version 1.9.3 (EPL 2.0) predates this. We pin 1.9.3 (decision D1, section 11).
+
+## 1. Architecture overview
+
+### 1.1 The question to settle first: why a CRDT at all?
+
+PostgreSQL will give every operation a position in one total order per document. With a central order you could use operational transformation or plain server-side rebasing, and you would not strictly need a CRDT. Expect to be asked this.
+
+| Approach | Strength | Cost |
+|---|---|---|
+| OT with a central server | No tombstones, small metadata | Transform functions are easy to get wrong; a long offline branch must be transformed against everything missed |
+| Server rebasing | Simple server | Clients rebase on every remote edit; server arbitrates every conflict |
+| **RGA CRDT plus a server log** | Local edits never wait; offline edits merge by the same code path as live ones; any instance can accept any edit | Tombstones, per-character identity, harder client |
+
+The CRDT is justified here by requirement 8 (offline editing) and requirement 5 (multiple instances), not by the absence of a server. The two mechanisms do different jobs:
+
+- **The CRDT decides what the document looks like.** It needs no order beyond "an element's origin arrives first".
+- **The log sequence number decides who has received what.** It turns synchronisation into one integer per client.
+
+Do not let the second leak into the first. If document content ever depends on `server_seq`, optimistic edits stop converging.
+
+### 1.2 Components
+
+```
+ Browser A                     Browser B                     Browser C
++-----------------+          +-----------------+          +-----------------+
+| CodeMirror view |          |       ...       |          |       ...       |
+| Editor binding  |          +--------+--------+          +--------+--------+
+| TS RGA replica  |                   |                            |
+| Sync client     |                   |                            |
+| IndexedDB queue |                   |                            |
++--------+--------+                   |                            |
+         | WebSocket                  | WebSocket                  | WebSocket
++--------v----------------------------v------+   +-----------------v---------+
+| Instance 1                                 |   | Instance 2                |
+|  WebSocket gateway  (sessions, framing)    |   |  same components          |
+|  Document session   (one mailbox per doc)  |   |                           |
+|  Java RGA replica   (validation, snapshot) |   |                           |
+|  Persistence        (transaction boundary) |   |                           |
+|  Fan-out bus        (Redis adapter)        |   |                           |
++------+----------------------+--------------+   +-----+--------------+------+
+       |                      |                        |              |
+       |                 +----v------------------------v----+         |
+       |                 | Redis Pub/Sub: a hint, can be    |         |
+       |                 | lost without losing data         |         |
+       |                 +----------------------------------+         |
++------v--------------------------------------------------------------v------+
+| PostgreSQL: the source of truth                                            |
+| documents | operations | replica_progress | snapshots                       |
++----------------------------------------------------------------------------+
+```
+
+Any instance can serve any document. Routing by document ID at the load balancer would reduce duplicate in-memory replicas, but correctness must not depend on it.
+
+### 1.3 Modules
+
+| Module | Contents | May depend on |
+|---|---|---|
+| `crdt-core` | RGA, IDs, operations, causal buffer, snapshot codec | JDK only |
+| `server` | WebSocket, sessions, persistence, Redis, compaction | `crdt-core`, Spring |
+| `client/crdt` | TypeScript RGA | Nothing |
+| `client/sync` | Socket, queue, IndexedDB | `client/crdt` |
+| `client/ui` | React, CodeMirror, presence | `client/sync` |
+| `conformance` | Shared test vectors in JSON | Nothing |
+| `loadtest` | Node harness reusing `client/sync` | `client/*` |
+
+## 2. Data flow: two users insert at the same position
+
+The document is `Hi`. Alice and Bob both place the cursor after `i` and type at the same moment, Alice `!` and Bob `?`.
+
+Identifiers are written `counter@replica`. Existing elements are `H = 1@s` and `i = 2@s`. Both replicas have seen counter 2, so both allocate counter 3.
+
+```
+Alice                       Instance 1 / PostgreSQL / Instance 2              Bob
+insert 3@alice '!' after 2@s                          insert 3@bob '?' after 2@s
+screen: Hi!   (immediate)                             screen: Hi?   (immediate)
+   |--- op ------------------> [1]                  [2] <------------- op ---|
+                               tx: seq 41 = 3@alice
+                                             tx: seq 42 = 3@bob
+   <-- ack (41) --------------                        ----- 41: 3@alice ---->
+   <-- 42: 3@bob -------------                        ----- ack (42) ------->
+screen: Hi?!                                          screen: Hi?!
+```
+
+The rule orders siblings by **descending ID**, and `3@bob > 3@alice` because the counters tie and `bob > alice`.
+
+- **Alice receives `3@bob`.** Start right of `2@s`. The next element is `3@alice`, which is smaller, so insert here: `H i ? !`.
+- **Bob receives `3@alice`.** Start right of `2@s`. The next element is `3@bob`, which is larger, so skip it. Insert after: `H i ? !`.
+
+Two things to notice:
+
+1. The sequence numbers 41 and 42 played no part in the ordering. Had Bob committed first, the text would still be `Hi?!`.
+2. Alice applied her own operation before 42 and Bob applied his before 41. The replicas really did apply operations in different orders. The CRDT is what makes that safe.
+
+### What each crash point does
+
+| Failure | Result |
+|---|---|
+| Instance dies before commit | No ack. The client still holds the operation and resends it. |
+| Instance dies after commit, before ack or publish | The client resends and gets a duplicate ack. Other instances find the gap in PostgreSQL (section 4.4). |
+| Redis drops the message | Same recovery as above. |
+| Commit outcome unknown (connection lost during commit) | The instance discards in-memory state for that document, reloads from PostgreSQL, and lets the client resend. |
+
+## 3. CRDT design
+
+### 3.1 Intuition
+
+Positions such as "insert at index 5" break under concurrency because index 5 means different things to different people. RGA instead gives each character a permanent name and says "insert after the character named X". Names never shift. Two problems remain, and the rest of this section answers them: what if X was deleted, and what if two people insert after the same X?
+
+This design is the *timestamped insertion tree* formulation by Attiya et al. [1] of the original RGA by Roh et al. [2]. It uses Lamport-style IDs instead of the original's four-part `s4vector`.
+
+### 3.2 Data model
+
+```
+ReplicaId  = UUID, compared as canonical lowercase text
+ElementId  = (counter: long, replica: ReplicaId)     total order: counter, then replica
+Element    = (id: ElementId, codePoint: int, deleted: boolean)
+State      = ordered list of Elements beginning with a ROOT sentinel
+             + index ElementId -> Element
+             + maxCounter
+```
+
+An element is one Unicode **code point**. UTF-16 units would let a concurrent insert split a surrogate pair into invalid text. Code points can still split a multi-part emoji; that affects appearance, not convergence, and is accepted.
+
+**Trap: comparing replica IDs.** Java's `UUID.compareTo` treats the two halves as signed numbers. JavaScript compares the text. For `7fffffff-…` and `80000000-…` the JVM here returned `+1` for `UUID.compareTo` and `-1` for text comparison (checked). Using the obvious Java method would make the server and browser order concurrent inserts differently, but only for some ID pairs. Both sides must compare canonical text.
+
+### 3.3 Operations
+
+```
+OpEnvelope { replica, clientSeq, op }
+
+Insert { startCounter, origin: ElementId, text }     n code points, counters start..start+n-1
+Delete { targets: [ (replica, startCounter, length) ] }
+```
+
+- `clientSeq` is 1, 2, 3… for each replica with no gaps. It identifies an **operation** for deduplication and resend.
+- `counter` is the Lamport clock. It identifies and orders **elements**, and does have gaps from any one replica's view.
+
+Merging these two into one number is tempting. It loses the ability to notice a missing operation, because gaps in a Lamport clock are normal.
+
+An `Insert` of `n` characters is shorthand for `n` single inserts, each one's origin being the previous character. A 10,000-character paste becomes one log row. Deletes do not consume Lamport counters because they need no ordering.
+
+### 3.4 Algorithms
+
+**Generate locally.** `counter = maxCounter + 1`, where `maxCounter` covers every element ever seen, including deleted ones. The origin is the visible element left of the cursor, or ROOT.
+
+**Integrate an insert:**
+
+```
+if id is already present:      return DUPLICATE
+if origin is not present:      return MISSING_DEPENDENCY(origin)
+p = position just right of origin
+while p is inside the list and element[p].id > id:  p++
+insert at p;  maxCounter = max(maxCounter, id.counter)
+```
+
+**Integrate a delete.** If any target is unknown, report a missing dependency. Otherwise set `deleted = true`, which is permanent, and drop the character content.
+
+**Missing dependencies.** Keep the operation in a buffer keyed by the ID it waits for. When that element arrives, retry its waiters. The buffer has a size limit; exceeding it triggers a resync.
+
+### 3.5 Invariants
+
+| # | Invariant | Who enforces it |
+|---|---|---|
+| I1 | Element IDs are globally unique, and one ID always means the same origin and character | A fresh replica ID per page load; strictly increasing counters |
+| I2 | An element's counter is greater than its origin's counter; for a local insert, greater than every counter seen | Lamport clock; server validation |
+| I3 | An element is integrated only after its origin, a delete only after its targets | Causal buffer; server validation |
+| I4 | `deleted` only goes from false to true | No operation clears it |
+| I5 | An element, once placed, never moves relative to another | Integration only inserts |
+| I6 | Every prefix of the server log is causally closed | Server accepts each replica's operations in `clientSeq` order and rejects unknown references |
+
+### 3.6 Why replicas converge
+
+There are two separate claims, and they need different invariants.
+
+**Claim 1, convergence (proven, given I1, I3 and I4).** Any two delivery orders of the same operations give the same state.
+
+Any two orders that respect I3 can be turned into each other by swapping neighbouring independent operations. So it is enough to show that each such pair commutes.
+
+- **Two inserts `x` and `y`, with `x > y`.** Each lands just before the first smaller element to the right of its origin. `x` never stops `y`'s scan, because `x` is larger, so `y` always passes it. `y` could stop `x`'s scan only if `y` sits among the elements `x` skips. Those are all larger than `x`, but `y` always has a smaller element (or the end) immediately to its right. So `y` can only be at the very end of that stretch, which is the slot `x` was heading for anyway. Both orders give `x y` there.
+- **Insert and delete.** The scan ignores the deleted flag, and a delete moves nothing.
+- **Two deletes.** Setting a flag twice, or two flags in either order, gives the same result.
+
+Duplicates are ignored because the ID already exists. ∎
+
+**Claim 2, placement (proven, given I1 to I3).** The list equals a depth-first walk of the tree in which each element's parent is its origin, visiting siblings in descending ID order.
+
+By induction. Insert `x` with origin `o` into a list that already matches. The scan finds the right place because:
+
+- **It skips what it should.** A larger sibling `s` has `s > x`, and by I2 all its descendants are larger still.
+- **It stops where it should.** Next comes a smaller sibling, or the first element after `o`'s subtree. That element is a smaller sibling of `o` or of one of `o`'s ancestors `a`, so it is less than `a`, and `a ≤ o < x`.
+
+Claim 2 gives two properties users notice: text typed left to right stays together, and a new character appears exactly where it was typed.
+
+**What the Lamport clock is really for.** It is often said that RGA needs Lamport timestamps to converge. I assumed that too, and my model contradicted it. With this integration rule, Claim 1 does not use I2. The clock is needed for Claim 2. Without it, B types `1@b` at the start, A receives it, then A types at the start and allocates `1@a`. Since `1@b > 1@a`, A's character jumps to the right of B's. Every replica agrees, and every replica is wrong.
+
+| Run (checked with a throwaway Python model) | Cases | Result |
+|---|---|---|
+| Lamport, 2 replicas, 6 events, every permutation | 8,344 histories, 3,185,620 schedules | All agree, all match the tree |
+| Lamport, 3 replicas, 5 events, every permutation | 2,956 histories, 181,080 schedules | All agree, all match the tree |
+| Lamport, random, up to 5 replicas and 35 operations, duplicates | 20,000 histories, 60,000 schedules | All agree, all match the tree |
+| **No Lamport**, 2 replicas, 6 events, every permutation | 6,066 histories | All agree; **229 do not match the tree** |
+| **Arbitrary IDs**, every origin tree of up to 6 elements | 16,807 trees at size 6 | All agree |
+| Local inserts that miss the cursor | 1,816 inserts each | Lamport: 0. **No Lamport: 81** |
+
+An event is a local edit or a full sync from one replica to another.
+
+**I2 has two parts.** Exceeding the origin's counter gives Claim 2, and the `Insert` constructor enforces it. Exceeding every counter *seen* is what puts local text at the cursor, and only the author can get that right: no other replica can tell from the operation.
+
+**Consequence for testing:** a suite that checks only convergence cannot detect a broken clock. Section 8.2 shows this measured on the real code.
+
+**Limits.** The proofs cover the algorithm, not the Java or TypeScript code, and the model covers small cases only. It does not count towards the 10,000-scenario target, which the real Java code must meet. Claim 1 is a safety property; making sure operations eventually *arrive* is the job of sections 4 and 5. Gomes et al. [3] give a machine-checked convergence proof of RGA in Isabelle/HOL. They state that RGA requires an ID order consistent with causality, so keep I2 regardless.
+
+### 3.7 The tricky cases from the brief
+
+| Case | Behaviour |
+|---|---|
+| Same-position inserts | Descending ID order (section 2) |
+| Delete X while another user inserts after X | X becomes a tombstone and still anchors the insert; the new text survives |
+| Duplicate operation | Insert: ID already present. Delete: flag already set |
+| Out of order | Buffered until the origin arrives |
+| Long disconnection | Same merge code; section 5 covers transport |
+| Several inserts around deleted characters | Tombstones keep their place, so the proof applies unchanged |
+| Server restart mid-operation | Uncommitted work is resent by the client; committed work is replayed |
+
+### 3.8 Known weakness: interleaving
+
+Converging is not the same as reading well. Alice types `cat` and Bob types `dog`, concurrently, at the same place (checked in the model):
+
+- Typed left to right: `dogcat`. Each word stays whole.
+- Typed right to left, moving the cursor back before each letter: `dcoagt`.
+
+Weidner and Kleppmann [4] classify RGA the same way: forward non-interleaving is proven, backward interleaving occurs. Their Fugue algorithm avoids it by also recording a right-hand origin.
+
+**Recommendation:** implement RGA as you asked, since normal typing is left to right. Record this limitation, and add a test that documents it. Fugue is a good later experiment because only the tree and integration rule change.
+
+### 3.9 Data structure and cost
+
+| Operation | Linked list + hash map | Blocks + balanced tree |
+|---|---|---|
+| Integrate by ID | O(1) + elements skipped | O(log n) + skipped |
+| Index ↔ ID (client only) | O(n) | O(log n) |
+| Memory per character (estimate) | 60 to 120 bytes in Java | A few bytes in long runs |
+
+Start with the first. It is easy to reason about and becomes the reference oracle for anything faster. The server never needs index lookup. Move to blocks only if milestone M9 shows it matters. Runs are in the wire format from day one so that this change never alters the protocol.
+
+## 4. Backend design
+
+### 4.1 WebSocket layer
+
+**Raw `WebSocketHandler`, not STOMP.** STOMP adds its own topics, acknowledgements and broker relay. We need per-document sequence numbers and our own acknowledgements, so its semantics would compete with ours.
+
+| Client → server | Server → client |
+|---|---|
+| `hello {docId, protocol, epoch, cursor}` | `catchup {from, to, ops}` or `snapshot {upTo, state}` |
+| `ops {replica, firstClientSeq, ops[]}` | `ops {from, to, ops[]}` |
+| `presence {anchor, head}` | `ack {replica, upToClientSeq, serverSeq}` |
+| `ping` | `presence {...}`, `error {code, expectedClientSeq?}`, `pong` |
+
+JSON first, because it can be read in browser tools. A binary format is a later, measured change.
+
+**Validation.** One malformed operation in an append-only log can break every replica forever, so checks happen before the commit:
+
+- Size limits, valid Unicode, document permission.
+- The replica ID belongs to this connection's user.
+- `clientSeq` is exactly the next expected one. Lower is a duplicate and gets re-acknowledged. Higher is rejected with the expected value.
+- The origin or target exists.
+- `origin.counter < counter ≤ maxCounter + 1`.
+
+If either of the last two checks fails, catch up from PostgreSQL once and check again before rejecting, because this instance's replica may simply be behind. Validate a batch only after the previous transaction has finished, and check each operation against the ones before it in the same batch, since an operation may refer to text typed a moment earlier.
+
+The upper bound on the counter is exact. An honest client allocates `1 + max(seen)`, and everything it has seen is either already in the log or is its own earlier operation, which is processed first. Without the bound, one client could send a counter near 2^53, past which JavaScript integers lose precision, and poison the document for everyone.
+
+**Slow clients.** Each session has a bounded send buffer. On overflow, close the socket. The client reconnects with its cursor and catches up. Never drop individual messages and never let one slow reader block a document.
+
+### 4.2 One mailbox per document
+
+All work for a document inside an instance runs on one logical thread: a queue drained by a shared pool. The CRDT needs no locks, and ordering bugs become impossible to write by accident.
+
+The mailbox must not block on the database. It allows **one transaction in flight per document** and collects arriving operations for the next. Batches grow automatically under load, so commit cost is shared exactly when it matters.
+
+### 4.3 PostgreSQL
+
+```sql
+documents        (id uuid PK, title text, head_seq bigint, log_floor bigint,
+                  log_epoch int, created_at)
+operations       (doc_id, server_seq, replica_id, client_seq, payload, created_at,
+                  PRIMARY KEY (doc_id, server_seq),
+                  UNIQUE (doc_id, replica_id, client_seq))
+replica_progress (doc_id, replica_id, user_id, last_client_seq,
+                  PRIMARY KEY (doc_id, replica_id))
+snapshots        (doc_id, up_to_seq, format_version, state bytea, sha256, created_at,
+                  PRIMARY KEY (doc_id, up_to_seq))
+```
+
+`log_floor`, `log_epoch`, `user_id` and `snapshots` will be added by the milestones that use them.
+
+**Transaction for a batch** (implemented in `OperationLog.append`):
+
+```
+BEGIN
+  SELECT head_seq FROM documents WHERE id = ? FOR UPDATE      -- lock first
+  read replica_progress; keep only operations with clientSeq = last + 1
+  INSERT INTO operations ...  numbered head + 1, head + 2, ...
+  UPSERT replica_progress; UPDATE documents SET head_seq
+COMMIT
+then: acknowledge, deliver locally, publish to Redis
+```
+
+The lock must come before the duplicate check. In the other order, two simultaneous resends both see "not stored yet". An earlier draft reserved numbers first and rolled back on a duplicate, which did extra work exactly when the lock was contended.
+
+The result reports the last stored `clientSeq` for each replica. That one number answers both questions a client has: anything at or below it is safe to acknowledge, and anything above it must be resent from there.
+
+**Unknown outcome.** If the connection dies during commit, nobody can tell whether it succeeded. The only safe response is to submit the same operations again, which the duplicate check makes harmless.
+
+**Why not `BIGSERIAL`?** Sequences hand out numbers before commit. Transaction A takes 10, B takes 11, and B commits first. A reader sees 11, moves its cursor to 11, and never sees 10. That is silent, permanent loss. Holding the document's row lock until commit makes commit order equal sequence order, and leaves no gaps after a rollback.
+
+This is not a rare theoretical case. With a plain `BIGSERIAL` table and a reader following its cursor (measured, three runs each on this machine):
+
+| Parallel writers | Rows committed | Rows the reader never saw |
+|---|---|---|
+| 2 | 2,000 | 1, 3, 1 |
+| 8 | 8,000 | 263, 264, 257 |
+
+The price is one writer at a time per document. That is acceptable because batching shares the commit and different documents do not contend. It is the first place to look if write latency misses its target.
+
+**Known hazard for M5.** A writer that stalls while holding the lock blocks its document for everyone. The connection settings need `idle_in_transaction_session_timeout` and `lock_timeout`.
+
+**Commit before broadcast.** Broadcasting first would save one commit of latency, but a failed commit would leave other users holding an operation the log lacks. Keep the durable order and optimise only with evidence.
+
+### 4.4 Redis fan-out
+
+Redis documents Pub/Sub as at-most-once: a message missed by a subscriber is gone [5]. So treat it as a latency optimisation and never as a data path that must work.
+
+After commit, the instance publishes `{docId, from, to, ops}`; for large batches, only the range. Every instance, including the sender, uses one routine:
+
+```
+on range [from, to]:
+  to   <= lastApplied       → duplicate, ignore
+  from == lastApplied + 1   → apply and forward to local clients
+  otherwise                 → gap: wait briefly, then read the missing rows from PostgreSQL
+```
+
+Gap detection alone misses one case: if the **last** message is lost, nothing follows to reveal it. Three mechanisms cover that:
+
+1. Every 1 to 2 seconds, each instance reads `head_seq` for all its active documents in one query.
+2. After a Redis reconnection, it does the same immediately.
+3. Opening a document subscribes **first** and reads the log **second**. The reverse order leaves a window in which an operation is missed by both.
+
+With Redis fully down, users on one instance are unaffected and users on different instances see updates at the polling interval. That is a degraded mode, not an outage. Redis Streams would add durability we already have in PostgreSQL.
+
+### 4.5 Instance delivery order
+
+Instances forward operations to clients in contiguous `server_seq` order. The CRDT does not need this; the **cursor** does, since one integer can only describe "everything up to N". The client also applies defensively, so a bug here causes a resync and not divergence.
+
+### 4.6 Failure summary
+
+| Failure | Detection | Recovery | User sees |
+|---|---|---|---|
+| Redis message lost | Sequence gap or poll | Read PostgreSQL | Up to about 2 s delay |
+| Redis down | Client library error | Polling | Slower cross-instance sync |
+| PostgreSQL down | Failed transaction | No acks; bounded queue, then close sockets | "Not saved", typing continues |
+| Instance crash | Socket closes | Reconnect to any instance | Brief reconnect |
+| PostgreSQL failover loses acknowledged commits | A log epoch, stored with the document and sent in `hello`, no longer matches | Resync from the server; lost operations are **not** recovered automatically | Possible loss of recent edits |
+
+The last row is the honest limit of "PostgreSQL is the source of truth". With asynchronous replication, a failover can lose commits already acknowledged, and clients have by then removed them from their outbox. Comparing the cursor with `head_seq` is not enough to detect it, because new edits soon reuse the lost sequence numbers; hence the epoch, which an operator increments on failover. Synchronous replication prevents it at a latency cost. For this project, run one primary, detect the condition, and document it.
+
+## 5. Offline synchronisation
+
+### 5.1 Client state
+
+Stored in IndexedDB: the replica snapshot, the cursor (highest contiguous `server_seq` applied), and the **outbox** of unacknowledged operations. An operation is written to the outbox before it is sent. The replica snapshot and its cursor are always written in one IndexedDB transaction; a cursor newer than its state would skip operations silently.
+
+### 5.2 Reconnection
+
+```
+1. connect, send hello {cursor}
+2. cursor >= log_floor:  server sends operations after the cursor
+   cursor <  log_floor:  server sends the snapshot, then the operations after it
+3. client applies them; for a snapshot, it loads the state and reapplies its outbox
+4. client resends its outbox in clientSeq order
+5. server accepts new operations and re-acknowledges duplicates
+6. live
+```
+
+Nothing is rebased or transformed. An operation written offline three days ago says "after `57@x`", and that still has exactly one meaning.
+
+Replacing local state with a snapshot is safe because the client's cursor is below the snapshot's position. The snapshot therefore contains everything the client had received from the server, and the outbox holds the rest.
+
+### 5.3 Replica identity is the dangerous part
+
+If two writers share a replica ID, they create different characters with the same ID. I1 fails and replicas diverge permanently. Realistic causes are two tabs reading the same IndexedDB, and "Duplicate tab", which copies `sessionStorage`.
+
+**Rule:** create a new replica ID on every page load and never persist it as "mine". Old outbox entries keep their original replica ID and are resent under it. If two tabs resend the same old entries, the operations are identical, so deduplication handles it. A Web Lock limits the duplicated traffic but is not needed for correctness.
+
+The cost is many short-lived replicas. That affects `replica_progress` and the snapshot's replica table. It also exposes RGA's interleaving across replicas if a user reloads mid-word, which is cosmetic.
+
+### 5.4 What offline merging does not give you
+
+Convergence does not preserve meaning. If one user deletes a paragraph while another edits inside it offline, the result is the surviving fragments of the second user's typing. That is consistent and possibly nonsense. After a long offline period, the UI should show what was merged.
+
+## 6. Snapshots and compaction
+
+### 6.1 Two different things called "compaction"
+
+| | Log truncation | Tombstone removal |
+|---|---|---|
+| Removes | Rows whose effect is in a snapshot | Deleted elements from the snapshot itself |
+| Safe when | The snapshot keeps every element ID, including deleted ones | No replica can still send an operation that refers to the removed element |
+| Needs to know about offline clients | **No** | **Yes, all of them** |
+| This project | Implement | Do not implement; discuss |
+
+This resolves the apparent conflict in the brief, between reducing storage and never destroying what a disconnected client needs. The client does not need the old *rows*. It needs their *information*: which elements exist, in what order, and which are deleted. A snapshot that keeps tombstones holds all of it.
+
+Removing tombstones is fundamentally different. An offline client may be about to insert after a deleted character, and without the tombstone there is nowhere to put it. Attiya et al. [1] prove that for a broad class of list protocols, metadata must grow at least linearly with the number of deletions, so this is not a limitation of our design in particular. The alternative is an expiry policy such as "offline longer than 30 days cannot merge automatically", which is a product decision.
+
+### 6.2 Snapshot contents
+
+```
+"RGA", format version,
+replica table [uuid],
+runs in document order: (replica index and deleted flag, start counter, length),
+all visible text as UTF-8,
+CRC-32
+```
+
+Implemented in `SnapshotCodec`. Two fields from the first draft were dropped:
+
+- **`upToSeq`** lives beside the bytes, in the database row or network frame. The sequence number is delivery state, and section 1.1 keeps that out of the CRDT.
+- **`maxCounter`** is recomputed on load. Every element is present, deleted ones included, so storing it would only add a value that could disagree. If tombstone removal is ever added, it must be stored, under a new format version.
+
+Equal states always give equal bytes, so comparing snapshot hashes detects divergence. A replica with operations still waiting refuses to create a snapshot, because they would be lost.
+
+Origins are not stored. The integration rule reads only IDs and their order, so the ordered list is sufficient. Consecutive characters from one replica compress into one run, and a deleted run costs a few bytes whatever its length.
+
+Deduplication must outlive the log. Once rows are deleted, their unique index no longer protects anything, so `replica_progress` is the authority and is never truncated.
+
+### 6.3 Procedure
+
+```
+1. Trigger: more than 1,000 operations or 256 KB since the last snapshot (starting values, to tune)
+2. Take a per-document advisory lock; skip if another instance holds it
+3. Read head_seq = S from committed data
+4. Load the previous snapshot P, replay operations (P, S], encode
+5. Verify: decode the bytes and compare with the state just built
+6. INSERT the snapshot at S
+7. Separately, keeping a recent tail:
+   BEGIN; lock the document row; set log_floor = F, where F <= P; delete rows <= F; COMMIT
+```
+
+- **Boundary consistency.** Sequence numbers are contiguous and commit in order, so rows up to `S` are final the moment `S` is visible. Editing does not pause.
+- **Rebuild from the log, not live memory.** This exercises the recovery path continuously, so a replay bug shows up as a failed verification, not during an outage.
+- **Keep the last two snapshots** (`P` and `S`) and only delete rows covered by the older one. A corrupt latest snapshot can then still be rebuilt.
+- **Keep a recent tail** so that short disconnections receive a few operations and not a whole document.
+- **Race.** A client may be reading the log while rows are deleted. The catch-up read must confirm its first row is `cursor + 1` and otherwise fall back to the snapshot.
+
+**Recovery:** load the latest valid snapshot, replay the rows after it, and check that they are contiguous up to `head_seq`.
+
+### 6.4 "Append-only" and "compaction" are in tension
+
+Requirement 6 asks for an append-only log and requirement 7 for less storage. Strictly, you cannot have both. The precise statement is: rows are never updated, and only a whole prefix is ever removed, after a verified snapshot covers it. The cost is losing character-level history before the floor. If version history matters, archive old rows and do not delete them.
+
+### 6.5 Is 70% reduction realistic?
+
+One single-character operation costs about 246 bytes (measured in PostgreSQL 18 with 100,000 synthetic rows from 20 interleaved replicas, 9-byte payloads):
+
+| Part | Bytes per operation |
+|---|---|
+| Row | 101 |
+| Primary key index | 41 |
+| Unique index on (document, replica, clientSeq) | 103 |
+| **Total** | **246** |
+
+The unique index costs as much as the data. It is only a backstop, because `replica_progress` under the row lock already decides what is a duplicate. M8 should consider dropping it.
+
+The same character in a snapshot run costs 1 byte plus a share of a 10 to 20 byte run header. If the log is truncated, the reduction should easily exceed 70%. If the log is kept, snapshots **add** storage and the reduction is negative.
+
+So the number says more about retention and typing pattern than about engineering. Define it before measuring:
+
+> reduction = 1 − (snapshots + retained log + `replica_progress`) / (full log), including indexes, on a recorded workload, at a stated retention setting.
+
+Also note that `DELETE` does not shrink PostgreSQL files; it frees space for reuse. Measure after a vacuum and report both logical and on-disk sizes.
+
+## 7. Frontend design
+
+### 7.1 Editor
+
+| Option | Verdict |
+|---|---|
+| `<textarea>` | Cannot draw remote cursors; loses selection on remote updates |
+| `contenteditable` by hand | Input methods, paste and mobile keyboards become the project |
+| **CodeMirror 6** | Recommended. Transaction-based, with decorations for cursors. Use it as a view only, without its collaboration package |
+
+This is one additional dependency. The reason is that the alternative spends your effort on browser quirks and not on distributed systems.
+
+### 7.2 Layers
+
+```
+CodeMirror ⇄ binding ⇄ RgaReplica ⇄ SyncClient ⇄ WebSocket / IndexedDB
+                                        |
+                      small store → React (status, presence list)
+```
+
+React never holds the document text. Typing should not trigger a React render.
+
+### 7.3 Optimistic updates without double application
+
+The local edit is applied to the replica immediately, with its final, permanent ID. There is no temporary ID to replace later. When the server confirms:
+
+- **An `ack`** removes the operation from the outbox. It is sent in sequence with other operations, so it also advances the cursor. The document is not touched. A repeated `ack` for a duplicate clears the outbox only.
+- **An echo of the full operation**, which can happen after a reconnect, is recognised because the ID already exists. It also counts as the acknowledgement.
+
+The more likely source of double application is the editor binding. A remote change is written into CodeMirror, which fires a change event, which looks like typing and generates a new operation. Every remote transaction must carry an annotation that the local-change listener ignores.
+
+Other binding traps: CodeMirror positions are UTF-16 offsets while elements are code points; line endings must be normalised before operations are created; and input-method composition must not be interrupted by remote edits.
+
+**Undo** should reverse only your own edits. CodeMirror's history can exclude remote transactions, and an undone deletion becomes a new insert with new IDs, because tombstones never come back.
+
+### 7.4 Cursors and presence
+
+- A cursor is anchored to an **element ID**, not an index, so it stays in place as others type. If that element is deleted, draw it at the nearest visible position to the left.
+- Presence is temporary. It goes through Redis but never PostgreSQL, is throttled to about 10 updates per second, and expires after about 30 seconds without a heartbeat.
+- Presence can arrive before the operation that created its anchor. Hold it until the anchor exists.
+
+### 7.5 Status shown to the user
+
+`Connecting`, `Synced`, `Saving (n pending)`, `Offline (n pending)`, `Error`. "Synced" appears only when the outbox is empty **and** the socket is live. A false "saved" is the worst bug this UI can have.
+
+### 7.6 The CRDT exists twice
+
+Java and TypeScript implementations can disagree, which no single-language test will find. `conformance/rga-v1.json` holds 208 cases that both must pass; `conformance/README.md` describes them. They include shuffled and duplicated deliveries, replica IDs on both sides of the signed-comparison boundary, emoji, and counters beyond 32 bits.
+
+The cases also replay **local edits** and require the exact operation each should produce. Section 8.2 shows why: a broken clock cannot be detected from finished operations.
+
+I checked the vectors with a throwaway JavaScript implementation written only from the documented rules. It passed all 208. Versions with a typical mistake did not (measured):
+
+| Mistake | Cases failing the most affected check | Caught by |
+|---|---|---|
+| UUIDs compared as signed | 144 | Schedules, sessions |
+| UTF-16 units used as characters | 155 | Schedules, sessions |
+| Tie-break reversed | 158 | Schedules, sessions |
+| Clock ignores other replicas | 108 | Sessions only |
+| Counters truncated to 32 bits | 1 | The large-counter case only |
+| Varints decoded with bitwise operators | 1 | The large-counter case only |
+
+## 8. Testing strategy
+
+### 8.1 Unit tests
+
+Every row of the table in section 3.7, plus ID ordering, run splitting, buffer limits, clock rules, code-point handling, and encode/decode round trips.
+
+### 8.2 Property-based tests
+
+**Generate histories, not random operations.** Independent random inserts almost always refer to missing elements and test little. Simulate 2 to 5 replicas that edit their own current state and occasionally sync. Then deliver the resulting operations under random order, duplication and delay.
+
+| # | Property |
+|---|---|
+| P1 | Any two delivery schedules of one history give identical state: IDs, order and tombstones, not only visible text |
+| P2 | The result equals a deliberately naive tree-walk implementation |
+| P3 | Applying everything twice equals applying it once |
+| P4 | Snapshot at any point plus the remaining operations equals full replay |
+| P5 | Decode(encode(state)) equals state, and later operations behave the same |
+| P6 | Relative order of two elements never changes once both exist |
+| P7 | The pending buffer is empty after full delivery |
+| P8 | An inserting user sees the text at their cursor |
+
+P1 alone is weak: replicas can agree on a wrong document. P2 and P8 close that hole.
+
+P1 to P3 and P6 to P8 are implemented in `ConvergencePropertyTest`, and P4 and P5 in `SnapshotPropertyTest`. Each property test makes 10,000 tries per build with a fresh random seed that is printed for replay. A further 300 tries use sessions of 300 to 600 steps.
+
+10,000 trivial histories would meet the number and prove little, so the build also fails if the generator stops producing hard cases. One measured run:
+
+| Case | Share of histories | Build fails below |
+|---|---|---|
+| Concurrent inserts after the same character | 82% | 70% |
+| Insert after a character someone else concurrently deleted | 43% | 30% |
+| Operations still waiting when delivery is cut at a random point (P7) | 48% | 35% |
+
+Histories had up to 40 steps: 56% had 10 or more operations, and 3% had none.
+
+**Testing the tests.** I injected 19 bugs into a copy of the code, one at a time, and ran only the property tests. All 19 were caught. The informative ones (measured):
+
+| Injected bug | P1 schedules agree | P2 matches reference | P8 lands at cursor |
+|---|---|---|---|
+| Clock ignores other replicas | missed | **missed** | caught |
+| Tie-break reversed | missed | caught | missed |
+| UUIDs compared as signed | missed | caught | missed |
+| Tombstone keeps its content | missed | caught | missed |
+| Scan stops one element early | caught | caught | missed |
+| Dependencies dropped, not held | caught | caught | missed |
+
+- **P1 missed 6 of the 19 bugs**, as section 3.6 predicts.
+- **P8 is the only property that catches the clock bug.** I had predicted P2 would too. The reference builds the tree from the IDs it is given, so it cannot tell that an ID was badly chosen.
+- **P2 catches the signed comparison** only because the reference deliberately compares IDs as text. The cross-language vectors in section 7.6 are still needed for the TypeScript side.
+- **P3 and P6 caught nothing that P1 or P2 missed.** They are kept because their failures point directly at the cause.
+
+**Snapshot code.** Of 21 further injected bugs, 17 were caught at first. Three exposed real gaps in the tests, now closed: the restored length was never compared, no number was ever exactly 128, and no test used a huge count. The last one showed that a check was redundant, so it was removed. The lesson is that random histories rarely reach numeric boundaries, so those need explicit tests.
+
+These results are evidence about the tested cases. They are not a proof about all histories.
+
+**Coverage.** 90% line and branch on `crdt-core` with JaCoCo, as a CI gate. Coverage shows what ran, not what was checked.
+
+### 8.3 Integration tests
+
+Real PostgreSQL and Redis through Testcontainers, with two server instances in one test process.
+
+The log tests in M4 cover parallel writers on two instances, simultaneous resends, a lost commit reply, a writer dying mid-transaction, and the database process being killed while clients write. I injected 15 bugs into a copy, including sequence-based numbering, and all were caught. One survived at first because the test had damaged a second row that raised the same error; it now checks the message.
+
+Two limits of these tests. Killing the process does not simulate a power failure, because the operating system keeps its cache. And Testcontainers starts PostgreSQL with `fsync=off` unless told otherwise; we turn it on, or any durability or latency result would be meaningless.
+
+The full plan:
+
+| Scenario | Must show |
+|---|---|
+| Two instances, clients on each | Convergence |
+| Redis messages dropped, including the last one | Recovery by gap and by poll |
+| Redis stopped and restarted | Degraded, then recovered |
+| PostgreSQL paused | No acks and no loss on resume |
+| Instance killed between commit and publish | Other instance catches up |
+| Parallel writers on one document | Contiguous sequence in commit order |
+| Client offline across a truncation | Merge through the snapshot |
+| Resend after truncation | Deduplicated by `replica_progress` |
+| Join during heavy editing | No missed operations |
+
+### 8.4 Performance
+
+**Percentiles.** If p95 is 80 ms, 95% of samples took 80 ms or less. Percentiles cannot be averaged across machines; merge histograms. Report p50, p95, p99, maximum and sample count.
+
+| Metric | From → to |
+|---|---|
+| CRDT apply | Inside `integrate`, with JMH |
+| Server processing | Frame received → acknowledgement queued |
+| Database commit | Transaction start → commit returns |
+| Redis fan-out | Publish → received by the other instance |
+| **Client-to-client sync** | Key event scheduled on client A → applied on client B |
+
+Only the last is the "under 100 ms" target, and it must be quoted with its network conditions. Loopback results say nothing about internet latency, so also run with injected delay.
+
+**Harness.** A Node program reusing the real client sync code, with all virtual clients on one machine so that one clock times both ends. Three rules keep it honest:
+
+1. Send on a fixed schedule and measure from the **intended** send time. Waiting for replies before sending hides stalls; this error is called coordinated omission.
+2. Record the harness's own event-loop delay, and discard runs where it is significant.
+3. After every run, check that all clients converged. A fast system that lost data has failed.
+
+**Fan-out is the predicted bottleneck (estimate).** At 5 keystrokes per second each:
+
+| Editors | Operations in per second | Frames out, unbatched | Frames out, 25 ms batches |
+|---|---|---|---|
+| 50 | 250 | 12,500 | 2,000 |
+| 100 | 500 | 50,000 | 4,000 |
+| 200 | 1,000 | 200,000 | 8,000 |
+
+Unbatched fan-out grows with the square of the editor count. A short batching window makes the frame count linear, for up to 25 ms of added latency. Payload bytes still grow quadratically. Build batching with a configurable window, then measure both settings.
+
+## 9. Roadmap
+
+Each milestone ends with passing tests and something you can explain.
+
+| # | Milestone | Done when |
+|---|---|---|
+| M0 | Build skeleton, CI on JDK 17 | Empty modules build in GitHub Actions |
+| M1 | `crdt-core`: IDs, insert, delete, buffer | Unit tests pass; every case in 3.7 covered |
+| M2 | Property tests and reference oracle | P1 to P3 and P6 to P8 at 10,000+ tries; injected bugs caught; coverage measured |
+| M3 | Snapshot codec and test vectors | P4 and P5 pass; vectors exported |
+| M4 | PostgreSQL log | Parallel-writer, duplicate and replay tests pass |
+| M5 | WebSocket server, single instance | Scripted clients converge, including after a kill |
+| M6 | TypeScript CRDT, sync client, editor | Vectors pass; two browsers edit live |
+| M7 | Redis and two instances | All Redis failure tests pass |
+| M8 | Offline, compaction | Offline-across-truncation test passes; storage measured |
+| M9 | Presence, load tests, tuning | Latency report at 50, 100 and 200 editors |
+
+The CRDT comes first because every later layer assumes it. Redis comes after the browser client because a single instance is already a useful system, and gaps are easier to debug when only one new thing can cause them.
+
+## 10. Risks
+
+Ordered by how much damage they do and how hard they are to notice:
+
+| # | Risk | Why it is nasty | Mitigation |
+|---|---|---|---|
+| 1 | Java and TypeScript disagree | Appears only for certain ID pairs | Shared vectors; text comparison |
+| 2 | Reused replica ID | Permanent divergence, invisible at first | New ID per page load; server checks ownership |
+| 3 | Sequence visible out of commit order | Rare silent loss under load | Row lock; parallel-writer test |
+| 4 | Lost last Redis message | Demo works; document sticks until the next edit | Head polling; a test that drops it |
+| 5 | Bad operation in the log | Breaks every replica on every load | Validate before commit |
+| 6 | Editor feedback loop, offset errors | Duplicated or misplaced text | Annotated transactions; emoji and paste tests |
+| 7 | Truncation removes deduplication | Appears only after compaction plus a resend | `replica_progress`; dedicated test |
+| 8 | Tests that cannot fail, especially convergence-only tests | False confidence | Oracle; injected bugs; case statistics |
+| 9 | Fan-out cost at 200 editors | Quadratic | Batching; measure |
+| 10 | Memory growth from tombstones | Slow, depends on document age | Run encoding; measure |
+
+For production monitoring, compare a hash of replica state at equal `server_seq` across instances and clients with empty outboxes. It is cheap and is the only direct detector of divergence in the field.
+
+**Gap in the brief: authentication.** It specifies none, yet validation depends on knowing who owns a replica ID. I propose a minimal signed token with per-document access, and an `Origin` check on the WebSocket handshake. Full account management stays out of scope.
+
+**Out of scope for version 1:** rich text, tombstone removal, version history, multi-region.
+
+## 11. Decisions needed
+
+| # | Decision | Recommendation |
+|---|---|---|
+| D1 | jqwik version, given its policy on AI coding agents from 1.10 | **Decided 2026-12-16: pin 1.9.3**, which predates the policy |
+| D2 | Truncate the log, or archive it | Truncate with a retained tail |
+| D3 | RGA or Fugue | RGA, with interleaving documented |
+| D4 | CodeMirror 6 | Yes |
+| D5 | Authentication | Minimal signed token |
+
+D2 to D5 are open. None of them affects M2 or M3.
+
+## References
+
+1. Attiya, Burckhardt, Gotsman, Morrison, Yang, Zawirski. *Specification and Complexity of Collaborative Text Editing.* PODC 2016. <https://software.imdea.org/~gotsman/papers/editing-podc16.pdf>
+2. Roh, Jeon, Kim, Lee. *Replicated abstract data types: Building blocks for collaborative applications.* JPDC, 2011. Cited through [1], [3] and [4]; I did not read it directly.
+3. Gomes, Kleppmann, Mulligan, Beresford. *Verifying Strong Eventual Consistency in Distributed Systems.* OOPSLA 2017. <https://arxiv.org/abs/1707.01747>
+4. Weidner, Kleppmann. *The Art of the Fugue: Minimizing Interleaving in Collaborative Text Editing.* IEEE TPDS, 2025. <https://arxiv.org/abs/2305.00583>
+5. Redis documentation, *Pub/Sub*. <https://redis.io/docs/latest/develop/pubsub/>
+6. Spring Boot support dates. <https://api.spring.io/projects/spring-boot/generations>
+7. jqwik user guide. <https://jqwik.net/docs/current/user-guide.html>
