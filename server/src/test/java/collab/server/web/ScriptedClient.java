@@ -1,6 +1,7 @@
 package collab.server.web;
 
 import collab.crdt.Element;
+import collab.crdt.Insert;
 import collab.crdt.Operation;
 import collab.crdt.Replica;
 import collab.crdt.ReplicaId;
@@ -135,19 +136,22 @@ final class ScriptedClient {
         }
     }
 
-    synchronized void insert(int position, String text) {
-        edit(replica.insertLocal(position, text));
+    synchronized Insert insert(int position, String text) {
+        Insert insert = replica.insertLocal(position, text);
+        submit(insert);
+        return insert;
     }
 
     synchronized void editAtRandom() {
         boolean delete = replica.length() > 0 && random.nextInt(4) == 0;
-        edit(delete
+        submit(delete
                 ? replica.deleteLocal(random.nextInt(replica.length()), 1)
                 : replica.insertLocal(
                         random.nextInt(replica.length() + 1), TEXTS.get(random.nextInt(TEXTS.size()))));
     }
 
-    private void edit(Operation operation) {
+    /** The operation must already be applied here. */
+    synchronized void submit(Operation operation) {
         ClientOperation numbered = new ClientOperation(replica.id(), ++clientSeq, operation);
         outbox.add(numbered);
         if (ready) {
@@ -187,10 +191,6 @@ final class ScriptedClient {
 
     synchronized int waiting() {
         return outbox.size();
-    }
-
-    synchronized int length() {
-        return replica.length();
     }
 
     synchronized String text() {

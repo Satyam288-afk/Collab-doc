@@ -4,6 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import collab.crdt.Delete;
+import collab.crdt.ElementId;
+import collab.crdt.IdRange;
 import collab.server.log.TestDatabase;
 import collab.server.session.DocumentSessions;
 import com.zaxxer.hikari.HikariDataSource;
@@ -181,6 +184,11 @@ class CollaborationTest {
         Backend.await("no hasty visitor is left behind", () -> sessions.openCount() == 0);
     }
 
+    /**
+     * The operating system buffers data for a client that does not read: up to about 10 MB on Linux
+     * with default settings. Only beyond that does the server notice, so this sends about 20 MB.
+     * Deleting the same characters again creates that traffic without growing the document.
+     */
     @Test
     void clientThatStopsReadingIsDroppedWithoutDelayingOthers() throws Exception {
         BlockingQueue<Integer> closed = new LinkedBlockingQueue<>();
@@ -194,22 +202,27 @@ class CollaborationTest {
         awaitReady();
         TimeUnit.MILLISECONDS.sleep(300);
 
-        int messages = 100;
-        int size = 20_000;
+        ElementId first = alice.insert(0, "x".repeat(10_000)).start();
+        Delete everySecond = new Delete(IntStream.range(0, 4_000)
+                .mapToObj(i -> new IdRange(first.plus(2L * i), 1))
+                .toList());
+        int deletes = 500;
+        long sent = (long) deletes * everySecond.targets().size() * "[1000,0,1],".length();
         long slowest = 0;
-        for (int i = 1; i <= messages; i++) {
+        for (int i = 1; i <= deletes; i++) {
             long start = System.nanoTime();
-            int expected = i * size;
-            alice.insert(0, "x".repeat(size));
-            Backend.await("bob sees it", () -> bob.length() == expected);
+            alice.submit(everySecond);
+            long expected = i + 1;
+            Backend.await("bob receives it", () -> bob.isSyncedAt(expected));
             slowest = Math.max(slowest, System.nanoTime() - start);
         }
         assertTrue(slowest < TimeUnit.SECONDS.toNanos(2),
                 "slowest delivery took " + TimeUnit.NANOSECONDS.toMillis(slowest) + " ms");
 
         stuck.startReading();
-        assertNotNull(closed.poll(20, TimeUnit.SECONDS), "the stuck client was never dropped");
-        assertTrue(received.get() < (long) messages * size, "it received everything");
+        assertNotNull(closed.poll(20, TimeUnit.SECONDS),
+                () -> "never dropped; received " + received + " of about " + sent + " characters");
+        assertTrue(received.get() < sent, "it received everything");
     }
 
     @Test
