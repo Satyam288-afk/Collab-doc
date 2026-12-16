@@ -1,0 +1,19 @@
+# The database for local development. Port 54329 avoids any PostgreSQL already installed.
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    environment:
+      POSTGRES_DB: collab
+      POSTGRES_USER: collab
+      POSTGRES_PASSWORD: collab
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U collab"]
+      interval: 2s
+      retries: 30
+
+volumes:
+  postgres-data:

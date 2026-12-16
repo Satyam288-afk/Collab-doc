@@ -6,9 +6,11 @@ import static collab.crdt.Replica.ReceiveResult.BUFFER_FULL;
 import static collab.crdt.Replica.ReceiveResult.DUPLICATE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -322,6 +324,27 @@ class ReplicaTest {
             assertThrows(IdConflictException.class, () -> bob.receive(clash));
             assertConverged("ab", alice, bob);
         }
+    }
+
+    @Test
+    void acceptsWhatACorrectAuthorCouldSendAndExplainsTheRest() {
+        bothStartWith("ab");
+        ElementId second = new ElementId(2, ALICE);
+        ElementId unknown = new ElementId(9, ALICE);
+        assertEquals(Optional.empty(), bob.problemWith(alice.insertLocal(1, "xy")));
+        assertEquals(Optional.empty(), bob.problemWith(alice.deleteLocal(0, 1)));
+
+        assertProblem("unknown character 9@", new Insert(new ElementId(10, BOB), unknown, "x"));
+        assertProblem("unknown character 3@", new Delete(List.of(new IdRange(second, 2))));
+        assertProblem("counter 4 skips ahead", new Insert(new ElementId(4, BOB), second, "x"));
+        assertProblem("reuses ID 2@", new Insert(second, new ElementId(1, ALICE), "x"));
+        assertProblem("reuses ID 1@", new Insert(new ElementId(1, ALICE), ElementId.ROOT, "x"));
+        assertEquals("ab", bob.text());
+    }
+
+    private void assertProblem(String expected, Operation operation) {
+        String problem = bob.problemWith(operation).orElseThrow();
+        assertTrue(problem.contains(expected), problem);
     }
 
     @Test

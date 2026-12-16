@@ -1,6 +1,6 @@
 # Collaborative text editor: architectural analysis
 
-Status, 2026-12-16: M0 to M4 are implemented (`crdt-core`, `conformance`, and the operation log in `server`). Everything else is a proposal.
+Status, 2026-12-16: M0 to M5 are implemented (`crdt-core`, `conformance`, and a single-instance `server`). Everything else is a proposal.
 
 Claims in this document carry one of four labels where the difference matters:
 
@@ -106,8 +106,8 @@ screen: Hi!   (immediate)                             screen: Hi?   (immediate)
    |--- op ------------------> [1]                  [2] <------------- op ---|
                                tx: seq 41 = 3@alice
                                              tx: seq 42 = 3@bob
-   <-- ack (41) --------------                        ----- 41: 3@alice ---->
-   <-- 42: 3@bob -------------                        ----- ack (42) ------->
+   <-- 41: own echo ----------                        ----- 41: 3@alice ---->
+   <-- 42: 3@bob -------------                        ----- 42: own echo --->
 screen: Hi?!                                          screen: Hi?!
 ```
 
@@ -269,7 +269,7 @@ Weidner and Kleppmann [4] classify RGA the same way: forward non-interleaving is
 |---|---|---|
 | Integrate by ID | O(1) + elements skipped | O(log n) + skipped |
 | Index ↔ ID (client only) | O(n) | O(log n) |
-| Memory per character (estimate) | 60 to 120 bytes in Java | A few bytes in long runs |
+| Memory per character | 98 bytes in Java (measured, JDK 25) | A few bytes in long runs |
 
 Start with the first. It is easy to reason about and becomes the reference oracle for anything faster. The server never needs index lookup. Move to blocks only if milestone M9 shows it matters. Runs are in the wire format from day one so that this change never alters the protocol.
 
@@ -279,34 +279,33 @@ Start with the first. It is easy to reason about and becomes the reference oracl
 
 **Raw `WebSocketHandler`, not STOMP.** STOMP adds its own topics, acknowledgements and broker relay. We need per-document sequence numbers and our own acknowledgements, so its semantics would compete with ours.
 
-| Client → server | Server → client |
-|---|---|
-| `hello {docId, protocol, epoch, cursor}` | `catchup {from, to, ops}` or `snapshot {upTo, state}` |
-| `ops {replica, firstClientSeq, ops[]}` | `ops {from, to, ops[]}` |
-| `presence {anchor, head}` | `ack {replica, upToClientSeq, serverSeq}` |
-| `ping` | `presence {...}`, `error {code, expectedClientSeq?}`, `pong` |
+The messages are specified in [PROTOCOL.md](PROTOCOL.md). JSON first, because it can be read in browser tools. A binary format is a later, measured change.
 
-JSON first, because it can be read in browser tools. A binary format is a later, measured change.
+**The echo is the acknowledgement.** The first draft had a separate `ack` message. Instead, authors receive their own operations back in log order, like everyone else. There is then one stream, one cursor, and no special case for the author. It costs one extra recipient per operation.
 
-**Validation.** One malformed operation in an append-only log can break every replica forever, so checks happen before the commit:
+**Authentication.** The first message carries a token signed with HMAC-SHA256 that grants one user access to one document. It is not sent in the URL, because URLs end up in logs. Tokens cannot be revoked, and their lifetime is also the longest time someone can stay offline and still synchronise.
 
-- Size limits, valid Unicode, document permission.
-- The replica ID belongs to this connection's user.
-- `clientSeq` is exactly the next expected one. Lower is a duplicate and gets re-acknowledged. Higher is rejected with the expected value.
-- The origin or target exists.
-- `origin.counter < counter ≤ maxCounter + 1`.
+**Validation.** One malformed operation in an append-only log can break every replica forever. These checks run **under the row lock**, after duplicates are removed:
 
-If either of the last two checks fails, catch up from PostgreSQL once and check again before rejecting, because this instance's replica may simply be behind. Validate a batch only after the previous transaction has finished, and check each operation against the ones before it in the same batch, since an operation may refer to text typed a moment earlier.
+- The replica ID belongs to this user. The first user to write with an ID owns it.
+- `clientSeq` is exactly the next expected one. Anything else is answered with the last stored number.
+- The origin or target exists, the new IDs are unused, and `counter ≤ maxCounter + 1`.
 
-The upper bound on the counter is exact. An honest client allocates `1 + max(seen)`, and everything it has seen is either already in the log or is its own earlier operation, which is processed first. Without the bound, one client could send a counter near 2^53, past which JavaScript integers lose precision, and poison the document for everyone.
+The last bound is exact. An honest client allocates `1 + max(seen)`, and everything it has seen is either already in the log or is its own earlier operation, which is processed first. Without the bound, one client could send a counter near 2^53, past which JavaScript integers lose precision, and poison the document for everyone.
 
-**Slow clients.** Each session has a bounded send buffer. On overflow, close the socket. The client reconnects with its cursor and catches up. Never drop individual messages and never let one slow reader block a document.
+**Why under the lock.** The first draft checked before the transaction. That is wrong when one batch holds operations of two replicas, for example after a page reload. If the first replica's operation is refused because of a gap, a second replica's operation that refers to it must be refused too. Only the transaction knows which operations were really accepted, so each one is applied to the in-memory replica as it is admitted and the next is checked against that.
+
+**Slow clients.** Each connection has its own queue and sends on its own thread, so a blocked socket delays nobody else. The queue is bounded. On overflow, close the socket. The client reconnects with its cursor and catches up. Never drop individual messages and never let one slow reader block a document.
 
 ### 4.2 One mailbox per document
 
 All work for a document inside an instance runs on one logical thread: a queue drained by a shared pool. The CRDT needs no locks, and ordering bugs become impossible to write by accident.
 
-The mailbox must not block on the database. It allows **one transaction in flight per document** and collects arriving operations for the next. Batches grow automatically under load, so commit cost is shared exactly when it matters.
+The mailbox runs the database transaction itself and blocks while it lasts. The first draft forbade that and kept the transaction on another thread. Blocking is simpler and safe here: operations that arrive meanwhile queue up and share the next transaction, so batches grow exactly when the database is the bottleneck. The cost is one pool thread per document being written, and the pool is the size of the connection pool anyway.
+
+**Crash-only sessions.** If anything unexpected happens, such as a commit with an unknown outcome, the session does not try to repair its memory. It disconnects everyone and is discarded. Clients reconnect, the state is rebuilt from the log, and resending is safe. Recovery is then the same code path as a server restart, which the tests exercise constantly.
+
+**Long catch-ups** are sent page by page before the client joins the mailbox. Only the last, short page is sent inside it, atomically with subscribing, so a newcomer neither misses an operation nor holds up the others.
 
 ### 4.3 PostgreSQL
 
@@ -353,7 +352,7 @@ This is not a rare theoretical case. With a plain `BIGSERIAL` table and a reader
 
 The price is one writer at a time per document. That is acceptable because batching shares the commit and different documents do not contend. It is the first place to look if write latency misses its target.
 
-**Known hazard for M5.** A writer that stalls while holding the lock blocks its document for everyone. The connection settings need `idle_in_transaction_session_timeout` and `lock_timeout`.
+**Stalled writers.** A writer that freezes while holding the lock would block its document for everyone. `application.yaml` therefore sets `lock_timeout`, `statement_timeout`, `idle_in_transaction_session_timeout` and a socket timeout.
 
 **Commit before broadcast.** Broadcasting first would save one commit of latency, but a failed commit would leave other users holding an operation the log lacks. Keep the durable order and optimise only with evidence.
 
@@ -536,8 +535,8 @@ React never holds the document text. Typing should not trigger a React render.
 
 The local edit is applied to the replica immediately, with its final, permanent ID. There is no temporary ID to replace later. When the server confirms:
 
-- **An `ack`** removes the operation from the outbox. It is sent in sequence with other operations, so it also advances the cursor. The document is not touched. A repeated `ack` for a duplicate clears the outbox only.
-- **An echo of the full operation**, which can happen after a reconnect, is recognised because the ID already exists. It also counts as the acknowledgement.
+- **The operation itself comes back** in log order. The replica recognises the ID and changes nothing; the client removes it from the outbox and advances its cursor.
+- **A `progress` message** answers a resend that was already stored. It only clears the outbox.
 
 The more likely source of double application is the editor binding. A remote change is written into CodeMirror, which fires a change event, which looks like typing and generates a new operation. Every remote transaction must carry an annotation that the local-change listener ignores.
 
@@ -635,6 +634,10 @@ Real PostgreSQL and Redis through Testcontainers, with two server instances in o
 
 The log tests in M4 cover parallel writers on two instances, simultaneous resends, a lost commit reply, a writer dying mid-transaction, and the database process being killed while clients write. I injected 15 bugs into a copy, including sequence-based numbering, and all were caught. One survived at first because the test had damaged a second row that raised the same error; it now checks the message.
 
+The server tests in M5 use scripted clients that follow PROTOCOL.md and record any broken promise, such as a gap in the sequence. They cover 20 editors with dropped connections, offline edits, a client that stops reading, a stalled database, two instances on one log, and a separate server process killed four times while 8 clients type. Of 23 injected bugs, 19 were caught at first. The other four needed a failure or a race at one exact moment, so `DocumentSessionTest` now runs sessions on the calling thread with injected commit failures, where such moments are reproducible. All 23 are caught.
+
+**A bug the Java tests missed.** Every test passed while any message with a non-ASCII character froze its connection, with no error anywhere. The cause was an optimisation of ours: a 1-byte buffer for binary messages, which Tomcat also uses to decode text. The scripted clients only typed `ab`. A 10-line JavaScript client following the README found it. Two lessons: test data must include every kind of text a user can type, and at least one check must go through a client that shares no code with the server.
+
 Two limits of these tests. Killing the process does not simulate a power failure, because the operating system keeps its cache. And Testcontainers starts PostgreSQL with `fsync=off` unless told otherwise; we turn it on, or any durability or latency result would be meaningless.
 
 The full plan:
@@ -719,6 +722,8 @@ Ordered by how much damage they do and how hard they are to notice:
 
 For production monitoring, compare a hash of replica state at equal `server_seq` across instances and clients with empty outboxes. It is cheap and is the only direct detector of divergence in the field.
 
+**Memory is a limit today.** At 98 bytes per character, deleted ones included, a million-character document takes about 100 MB on every instance that has it open. Anyone with edit access can create one, and nothing stops them yet. Block storage (section 3.9) or a size limit must come before any public deployment.
+
 **Gap in the brief: authentication.** It specifies none, yet validation depends on knowing who owns a replica ID. I propose a minimal signed token with per-document access, and an `Origin` check on the WebSocket handshake. Full account management stays out of scope.
 
 **Out of scope for version 1:** rich text, tombstone removal, version history, multi-region.
@@ -731,9 +736,9 @@ For production monitoring, compare a hash of replica state at equal `server_seq`
 | D2 | Truncate the log, or archive it | Truncate with a retained tail |
 | D3 | RGA or Fugue | RGA, with interleaving documented |
 | D4 | CodeMirror 6 | Yes |
-| D5 | Authentication | Minimal signed token |
+| D5 | Authentication | **Decided 2026-12-16: a minimal signed token** per user and document, without accounts |
 
-D2 to D5 are open. None of them affects M2 or M3.
+D2 to D4 are open.
 
 ## References
 

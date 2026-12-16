@@ -1,5 +1,6 @@
 package collab.server.log;
 
+import static collab.server.log.TestDatabase.append;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import collab.crdt.ReplicaId;
@@ -67,7 +68,7 @@ class OperationLogConcurrencyTest {
             typists.add(typist);
             writers.add(threads.submit((Callable<Void>) () -> {
                 for (int i = 0; i < batches; i++) {
-                    log.append(document, typist.editAtRandom(batchSize));
+                    append(log, document, typist.editAtRandom(batchSize));
                     if (i % 5 == 0) {
                         typist.catchUp(log, document);
                     }
@@ -123,7 +124,7 @@ class OperationLogConcurrencyTest {
             List<Callable<Integer>> resends = new ArrayList<>();
             for (int i = 0; i < WRITERS; i++) {
                 OperationLog log = instance(i);
-                resends.add(() -> log.append(document, edits).appended().size());
+                resends.add(() -> append(log, document, edits).appended().size());
             }
             int stored = 0;
             for (Future<Integer> resend : threads.invokeAll(resends)) {

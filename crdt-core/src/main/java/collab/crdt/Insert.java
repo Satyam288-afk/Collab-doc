@@ -25,6 +25,11 @@ public record Insert(ElementId start, ElementId origin, String text) implements 
         start.plus(text.codePointCount(0, text.length()) - 1L);
     }
 
+    /** Number of characters, in code points. */
+    public int length() {
+        return text.codePointCount(0, text.length());
+    }
+
     /** codePoints() joins valid pairs, so any surrogate it still reports is unpaired. */
     private static boolean isSurrogate(int codePoint) {
         return codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE;

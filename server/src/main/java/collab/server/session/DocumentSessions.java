@@ -1,0 +1,76 @@
+package collab.server.session;
+
+import collab.server.log.ClientOperation;
+import collab.server.log.LoggedOperation;
+import collab.server.log.OperationLog;
+import collab.server.protocol.MessageCodec;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Executor;
+
+/** The documents that clients have open on this instance. */
+public final class DocumentSessions {
+
+    private final OperationLog log;
+    private final Executor pool;
+    private final ConcurrentMap<UUID, DocumentSession> sessions = new ConcurrentHashMap<>();
+
+    public DocumentSessions(OperationLog log, Executor pool) {
+        this.log = log;
+        this.pool = pool;
+    }
+
+    /**
+     * Brings a client up to date and subscribes it. Blocks for as long as a long history takes to
+     * send, which is why that part happens here and not in the session that everyone shares.
+     */
+    public void join(ClientConnection client, UUID documentId, long cursor, int epoch) {
+        if (cursor > 0 && (epoch != log.epoch(documentId) || cursor > log.headSeq(documentId))) {
+            client.close(CloseReason.RESET, "the cursor is not valid here");
+            return;
+        }
+        long sent = cursor;
+        while (client.isOpen()) {
+            List<LoggedOperation> page =
+                    log.readAfter(documentId, sent, DocumentSession.PAGE_SIZE);
+            if (page.size() < DocumentSession.PAGE_SIZE) {
+                subscribe(client, documentId, sent);
+                return;
+            }
+            client.sendAndWait(MessageCodec.operations(page));
+            sent += page.size();
+        }
+    }
+
+    private void subscribe(ClientConnection client, UUID documentId, long cursor) {
+        sessions.computeIfAbsent(documentId, this::open)
+                .join(client, cursor, () -> subscribe(client, documentId, cursor));
+    }
+
+    private DocumentSession open(UUID documentId) {
+        return new DocumentSession(documentId, log, pool, () -> sessions.remove(documentId));
+    }
+
+    public void submit(ClientConnection client, UUID documentId, List<ClientOperation> operations) {
+        DocumentSession session = sessions.get(documentId);
+        if (session == null) {
+            client.close(CloseReason.TRY_AGAIN, "the document is not open");
+        } else {
+            session.submit(client, operations);
+        }
+    }
+
+    /** {@link ClientConnection#isOpen} must already be false, or a pending join could be missed. */
+    public void leave(ClientConnection client, UUID documentId) {
+        DocumentSession session = sessions.get(documentId);
+        if (session != null) {
+            session.leave(client);
+        }
+    }
+
+    public int openCount() {
+        return sessions.size();
+    }
+}
