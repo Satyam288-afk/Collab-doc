@@ -4,3 +4,7 @@ node_modules/
 *.iml
 .DS_Store
 .jqwik-database
+dist/
+coverage/
+test-results/
+playwright-report/

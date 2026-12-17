@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 @Timeout(60)
@@ -214,12 +215,35 @@ class ProtocolErrorTest {
         assertEquals(400, post("", "{\"title\":\" \"}", "").statusCode());
     }
 
+    @Test
+    void onlySomeoneWithAccessCanReadTheTitle() throws Exception {
+        JsonNode created = new JsonMapper().readTree(post("", "{\"title\":\" Été \"}", "").body());
+        String path = "/" + created.get("documentId").asString();
+
+        HttpResponse<String> described = get(path, "Bearer " + created.get("token").asString());
+        assertEquals(200, described.statusCode());
+        assertEquals("Été", new JsonMapper().readTree(described.body()).get("title").asString());
+
+        assertEquals(401, get(path, "").statusCode());
+        assertEquals(401, get(path, "Bearer " + token).statusCode());
+    }
+
     private static HttpResponse<String> post(String path, String body, String authorization)
+            throws Exception {
+        return send(path, "POST", HttpRequest.BodyPublishers.ofString(body), authorization);
+    }
+
+    private static HttpResponse<String> get(String path, String authorization) throws Exception {
+        return send(path, "GET", HttpRequest.BodyPublishers.noBody(), authorization);
+    }
+
+    private static HttpResponse<String> send(
+            String path, String method, HttpRequest.BodyPublisher body, String authorization)
             throws Exception {
         HttpRequest.Builder request = HttpRequest.newBuilder(
                         URI.create("http://127.0.0.1:" + Backend.port(application) + "/api/documents" + path))
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body));
+                .method(method, body);
         if (!authorization.isEmpty()) {
             request.header("Authorization", authorization);
         }

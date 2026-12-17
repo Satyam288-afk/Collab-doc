@@ -18,3 +18,30 @@ jobs:
           java-version: "17"
           cache: maven
       - run: ./mvnw --batch-mode --no-transfer-progress verify
+
+  client:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: client/.nvmrc
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: ./mvnw --batch-mode --no-transfer-progress -DskipTests package
+        working-directory: .
+      - run: docker compose up -d --wait
+        working-directory: .
+      # Uses the Chrome that the runner image already contains.
+      - run: npm run e2e

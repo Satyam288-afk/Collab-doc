@@ -179,6 +179,13 @@ public final class OperationLog {
                 .orElseThrow(() -> new DocumentNotFoundException(documentId));
     }
 
+    public String title(UUID documentId) {
+        return jdbc.queryForList("SELECT title FROM documents WHERE id = ?", String.class, documentId)
+                .stream()
+                .findFirst()
+                .orElseThrow(() -> new DocumentNotFoundException(documentId));
+    }
+
     public long headSeq(UUID documentId) {
         return jdbc.queryForList("SELECT head_seq FROM documents WHERE id = ?", Long.class, documentId)
                 .stream()

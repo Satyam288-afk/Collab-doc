@@ -12,11 +12,14 @@ A real-time collaborative text editor built on a custom RGA CRDT. Work in progre
 | M3 Snapshots and shared vectors | Done. The vectors are in [conformance](conformance/README.md) |
 | M4 PostgreSQL operation log | Done |
 | M5 WebSocket server, one instance | Done |
-| M6 onwards | Not started |
+| M6 Browser editor | Done |
+| M7 onwards | Not started |
 
 The design, proofs, roadmap and open decisions are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Run the server
+## Run
+
+Needs JDK 17 or newer, Node 22 and Docker.
 
 ```bash
 docker compose up -d --wait
@@ -30,8 +33,20 @@ docker compose up -d --wait
 COLLAB_TOKEN_SECRET="$(openssl rand -hex 32)" java -jar server/target/server-0.1.0-SNAPSHOT.jar
 ```
 
-It listens on port 8080. There is no user interface yet; [docs/PROTOCOL.md](docs/PROTOCOL.md) describes
-how to create a document and connect. A new secret invalidates every existing token.
+That is the server, on port 8080. A new secret invalidates every existing link. In a second terminal:
+
+```bash
+npm --prefix client ci
+```
+
+```bash
+npm --prefix client run dev
+```
+
+Open <http://localhost:5173>, create a document, and open its share link in another browser. Stop the
+server while you type to see offline editing.
+
+Other clients can follow [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Build and test
 
@@ -48,7 +63,23 @@ Without Docker, test only the CRDT:
 ./mvnw -pl crdt-core verify
 ```
 
+The client's unit tests need neither Java nor Docker:
+
+```bash
+npm --prefix client test
+```
+
+Its browser tests need Chrome, the database and the packaged server from above, and a built client:
+
+```bash
+npm --prefix client run build
+```
+
+```bash
+npm --prefix client run e2e
+```
+
 To replay a failing property, copy the seed from its output into `@Property(seed = "...")`.
 
 The build fails if line or branch coverage of `crdt-core` drops below 90%. The report is written to
-`crdt-core/target/site/jacoco/index.html`.
+`crdt-core/target/site/jacoco/index.html`. The client has the same limit for `src/crdt` and `src/sync`.
