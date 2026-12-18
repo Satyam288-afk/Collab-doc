@@ -4,6 +4,7 @@ import collab.server.auth.AccessTokens;
 import collab.server.log.OperationLog;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -25,6 +26,9 @@ class DocumentController {
     }
 
     record Access(UUID documentId, String token) {
+    }
+
+    record DocumentInfo(UUID documentId, String title) {
     }
 
     private final OperationLog log;
@@ -53,6 +57,19 @@ class DocumentController {
     Access invite(
             @PathVariable UUID documentId,
             @RequestHeader(value = "Authorization", defaultValue = "") String authorization) {
+        requireAccess(documentId, authorization);
+        return new Access(documentId, tokens.issue(documentId));
+    }
+
+    @GetMapping("/{documentId}")
+    DocumentInfo describe(
+            @PathVariable UUID documentId,
+            @RequestHeader(value = "Authorization", defaultValue = "") String authorization) {
+        requireAccess(documentId, authorization);
+        return new DocumentInfo(documentId, log.title(documentId));
+    }
+
+    private void requireAccess(UUID documentId, String authorization) {
         boolean allowed = authorization.startsWith(BEARER)
                 && tokens.verify(authorization.substring(BEARER.length()))
                         .filter(grant -> grant.documentId().equals(documentId))
@@ -60,6 +77,5 @@ class DocumentController {
         if (!allowed) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
         }
-        return new Access(documentId, tokens.issue(documentId));
     }
 }

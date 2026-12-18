@@ -8,10 +8,12 @@ characters, so a larger paste must be split into several inserts.
 | Request | Result |
 |---|---|
 | `POST /api/documents` with `{"title": "..."}` | `{"documentId", "token"}` for a new document |
+| `GET /api/documents/{id}` with `Authorization: Bearer <token>` | `{"documentId", "title"}` |
 | `POST /api/documents/{id}/tokens` with `Authorization: Bearer <token>` | Another token for the same document, to give to someone else |
 
 Each token stands for one new user and one document, and lasts 30 days by default. The server keeps
-no record of tokens, so **a token cannot be revoked**. Put tokens in the URL fragment of a share link
+no record of tokens, so **a token cannot be revoked**. A token begins with the document ID and a dot;
+treat the rest as opaque. Put tokens in the URL fragment of a share link
 (`#...`), which browsers do not send to servers, and never in a path or query.
 
 ## Client to server
@@ -50,10 +52,17 @@ Replica IDs are listed once per message in `replicas`; everywhere else a number 
 2. The author receives its own operations back. **That is the acknowledgement**: remove from the
    outbox everything of that replica up to the received `seq`. Applying it again changes nothing.
 3. On `ready`, send the whole outbox in order. Repeating operations is always safe.
-4. On `progress`, remove up to `clientSeq`, then resend anything after it.
-5. Use a new replica ID for every page load. Keep old outbox entries under their old ID.
-6. If no `pong` arrives within 10 seconds of a `ping`, treat the connection as lost and reconnect. A
-   connection can stall without closing.
+4. On `progress`, remove up to `clientSeq`. Later operations already sent on this connection are still
+   on their way, so do not send them again. If the next one you hold is not `clientSeq + 1`, the server
+   has lost operations that you no longer have: stop and show the problem.
+5. Use a new replica ID for every page load. Keep old outbox entries under their old ID, in their
+   original order, and send them with the token they were written under: the server ties a replica to
+   the first user who writes with it.
+6. If nothing at all arrives within 10 seconds of a `ping`, treat the connection as lost and
+   reconnect. A connection can stall without closing. Do not insist on the `pong` itself, which can
+   queue behind a long catch-up.
+7. Keep at most a few thousand operations in flight. The server ends connections with 1013 when more
+   than 20,000 are waiting for one document.
 
 ## Close codes
 

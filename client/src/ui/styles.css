@@ -1,0 +1,236 @@
+/*
+ * The colours follow iron gall ink, which goes onto the page blue and turns black as it dries.
+ * Here, "dry" means that the server has stored the text.
+ */
+:root {
+  --sheet: #ffffff;
+  --desk: #e6eaee;
+  --ink: #1c2230;
+  --fresh: #2743d2;
+  --faded: #566072;
+  --rust: #a3301c;
+  --text-face: 'Literata Variable', Georgia, serif;
+  --ui-face: system-ui, sans-serif;
+  --measure: 68ch;
+
+  color-scheme: light;
+  color: var(--ink);
+  background: var(--desk);
+  font-family: var(--ui-face);
+  font-size: 100%;
+  line-height: 1.5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body,
+h1,
+p {
+  margin: 0;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--fresh);
+  outline-offset: 2px;
+}
+
+button {
+  padding: 0.5rem 1rem;
+  border: 0;
+  border-radius: 4px;
+  background: var(--ink);
+  color: var(--sheet);
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--fresh);
+}
+
+button:disabled {
+  background: var(--faded);
+  cursor: default;
+}
+
+.fresh-ink {
+  color: var(--fresh);
+}
+
+.error {
+  color: var(--rust);
+}
+
+/* Home */
+
+.home {
+  min-height: 100dvh;
+  padding: 22vh clamp(1.25rem, 10vw, 9rem) 3rem;
+  background: var(--sheet);
+}
+
+.home form {
+  display: grid;
+  gap: 1.5rem;
+  justify-items: start;
+  max-width: 46rem;
+}
+
+.home label {
+  color: var(--faded);
+}
+
+.home input {
+  width: 100%;
+  padding: 0 0 0.25rem;
+  border: 0;
+  border-bottom: 2px solid var(--ink);
+  border-radius: 0;
+  background: none;
+  font-family: var(--text-face);
+  font-size: clamp(1.75rem, 5vw, 3.25rem);
+  line-height: 1.2;
+  caret-color: var(--fresh);
+}
+
+.home input:focus {
+  outline: 0;
+  border-color: var(--fresh);
+}
+
+.home input::placeholder {
+  color: #9aa3b1;
+}
+
+.explanation {
+  max-width: 56ch;
+  margin-top: 4rem;
+  font-family: var(--text-face);
+  font-size: 1.0625rem;
+  line-height: 1.6;
+}
+
+/* Document */
+
+.document {
+  display: grid;
+  grid-template-rows: auto auto 1fr;
+  height: 100dvh;
+}
+
+.document header {
+  grid-row: 1;
+  display: grid;
+  grid-template: 'title status share' / minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0.25rem 1.5rem;
+  padding: 0.75rem clamp(1rem, 3vw, 2rem);
+}
+
+.document h1 {
+  grid-area: title;
+  overflow: hidden;
+  font-family: var(--text-face);
+  font-size: 1.125rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status {
+  grid-area: status;
+  color: var(--faded);
+  font-size: 0.9375rem;
+}
+
+.status[data-connection='offline'] {
+  color: var(--fresh);
+}
+
+.problem {
+  grid-row: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.5rem;
+  padding: 0.75rem clamp(1rem, 3vw, 2rem);
+  background: var(--rust);
+  color: var(--sheet);
+}
+
+.problem p {
+  flex: 1 1 24rem;
+  max-width: 80ch;
+}
+
+.share {
+  grid-area: share;
+  position: relative;
+}
+
+.share-panel {
+  position: absolute;
+  right: 0;
+  z-index: 10;
+  display: grid;
+  gap: 0.75rem;
+  justify-items: start;
+  width: min(24rem, calc(100vw - 2rem));
+  margin-top: 0.5rem;
+  padding: 1.25rem;
+  border: 1px solid var(--ink);
+  border-radius: 4px;
+  background: var(--sheet);
+}
+
+.share-panel input {
+  width: 100%;
+  padding: 0.5rem;
+  border: 1px solid var(--faded);
+  border-radius: 4px;
+  text-overflow: ellipsis;
+}
+
+.share-panel p:empty {
+  display: none;
+}
+
+.sheet {
+  grid-row: 3;
+  min-height: 0;
+  background: var(--sheet);
+}
+
+.sheet .cm-editor {
+  height: 100%;
+}
+
+.sheet .cm-editor.cm-focused {
+  outline: 0;
+}
+
+.sheet .cm-scroller {
+  font-family: var(--text-face);
+  font-size: 1.1875rem;
+  line-height: 1.65;
+}
+
+.sheet .cm-content {
+  max-width: var(--measure);
+  margin: 0 auto;
+  padding: clamp(1.5rem, 6vh, 4rem) 1.25rem 40vh;
+  caret-color: var(--fresh);
+}
+
+@media (max-width: 40rem) {
+  .document header {
+    grid-template: 'title share' 'status status' / minmax(0, 1fr) auto;
+  }
+}

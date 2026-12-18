@@ -1,0 +1,236 @@
+import { expect, test, type Browser, type Page } from '@playwright/test';
+import { SyncClient, type Socket } from '../src/sync/client.ts';
+import { randomOffset } from '../test/editing.ts';
+import { MemoryOutbox } from '../test/fakeServer.ts';
+import { Random, randomSeed } from '../test/random.ts';
+import { Backend, SERVER_URL } from './backend.ts';
+
+const backend = new Backend();
+
+test.beforeAll(() => backend.start());
+test.afterAll(() => backend.kill());
+
+const editorOf = (page: Page) => page.getByRole('textbox', { name: 'Document text' });
+const statusOf = (page: Page) => page.locator('header .status');
+
+/** The document as a user would copy it, including parts scrolled out of view. */
+function textOf(page: Page): Promise<string> {
+  return page.evaluate(() => {
+    const content = document.querySelector('.cm-content') as unknown as {
+      cmTile: { view: { state: { doc: { toString(): string } } } };
+    };
+    return content.cmTile.view.state.doc.toString();
+  });
+}
+
+/** Each user has a separate browser profile, so nothing is shared except through the server. */
+async function openAs(browser: Browser, token: string): Promise<Page> {
+  const context = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] });
+  const page = await context.newPage();
+  page.on('pageerror', (error) => {
+    throw error;
+  });
+  await page.goto(`/#${token}`);
+  await expect(statusOf(page)).toHaveText('Saved');
+  return page;
+}
+
+async function openTwo(browser: Browser): Promise<[Page, Page]> {
+  const token = await backend.createDocument();
+  return [await openAs(browser, token), await openAs(browser, await backend.invite(token))];
+}
+
+async function expectSame(...pages: Page[]): Promise<string> {
+  for (const page of pages) {
+    await expect(statusOf(page)).toHaveText('Saved');
+  }
+  await expect
+    .poll(async () => new Set(await Promise.all(pages.map(textOf))).size, 'all pages agree')
+    .toBe(1);
+  return textOf(pages[0]!);
+}
+
+test('two people create, share and write a document at the same time', async ({ browser, page }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto('/');
+  await page.getByLabel('What are you writing?').fill('Été 👋');
+  await page.getByRole('button', { name: 'Create document' }).click();
+  await expect(page.getByRole('heading', { name: 'Été 👋' })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Share' }).click();
+  const link = await page.getByLabel(/Anyone with this link/).inputValue();
+  expect(link).not.toBe(page.url());
+  await page.getByRole('button', { name: 'Copy link' }).click();
+  await expect(page.getByText('Copied')).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(link);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.share-panel')).toHaveCount(0);
+  const other = await openAs(browser, new URL(link).hash.slice(1));
+  await expect(other.getByRole('heading', { name: 'Été 👋' })).toBeVisible();
+
+  await Promise.all([
+    editorOf(page).pressSequentially('The quick brown fox 👋\n', { delay: 10 }),
+    editorOf(other).pressSequentially('jumps over 語 नि\n', { delay: 10 }),
+  ]);
+  const text = await expectSame(page, other);
+  expect([...text].toSorted()).toEqual(
+    [...'The quick brown fox 👋\njumps over 語 नि\n'].toSorted(),
+  );
+
+  await page.reload();
+  expect(await expectSame(page, other)).toBe(text);
+});
+
+test('the cursor stays with its text while someone else writes before it', async ({ browser }) => {
+  const [a, b] = await openTwo(browser);
+  await editorOf(a).pressSequentially('end');
+  await expectSame(a, b);
+  await editorOf(b).pressSequentially('start ');
+  await expectSame(a, b);
+  await a.keyboard.type('!');
+  expect(await expectSame(a, b)).toBe('start end!');
+  await a.keyboard.press('ControlOrMeta+z');
+  await a.keyboard.press('ControlOrMeta+z');
+  expect(await expectSame(a, b)).toBe('start ');
+});
+
+test('writing continues while the server is down, even across a reload', async ({ browser }) => {
+  const [a, b] = await openTwo(browser);
+  await editorOf(a).pressSequentially('Together. ');
+  await expectSame(a, b);
+
+  await backend.kill();
+  await expect(statusOf(a)).toHaveText('Offline. You can keep writing');
+  await a.keyboard.type('From A. ');
+  await b.keyboard.press('Tab');
+  await editorOf(b).click();
+  await b.keyboard.press('ControlOrMeta+End');
+  await b.keyboard.type('From B. ');
+  await expect(statusOf(a)).toHaveText('Offline. 8 changes kept on this device');
+  await expect(a.locator('.cm-content .fresh-ink')).toHaveText('From A. ');
+
+  await a.reload();
+  await expect(statusOf(a)).toHaveText(
+    'Cannot reach the server. 8 changes kept on this device. Trying again…',
+  );
+
+  await backend.start();
+  const text = await expectSame(a, b);
+  expect(['Together. From A. From B. ', 'Together. From B. From A. ']).toContain(text);
+  await expect(b.locator('.cm-content .fresh-ink')).toHaveCount(0);
+});
+
+test('a large paste with every kind of line break arrives intact', async ({ browser }) => {
+  const [a, b] = await openTwo(browser);
+  const pasted = 'one\r\ntwo\rthree\n👋 "quoted" \\ \u0001\n'.repeat(5_000);
+  await a.evaluate((text) => navigator.clipboard.writeText(text), pasted);
+  await editorOf(a).click();
+  await a.keyboard.press('ControlOrMeta+v');
+  const text = await expectSame(a, b);
+  expect(text).toBe(pasted.replace(/\r\n?/g, '\n'));
+
+  await editorOf(b).click();
+  await b.keyboard.press('ControlOrMeta+a');
+  await b.keyboard.press('Delete');
+  expect(await expectSame(a, b)).toBe('');
+});
+
+for (const where of ['in the same line', 'in another line']) {
+  test(`an input method is not interrupted by writing ${where}`, async ({ browser }) => {
+    const [a, b] = await openTwo(browser);
+    await editorOf(a).pressSequentially('first\nsecond ');
+    await expectSame(a, b);
+    const input = await a.context().newCDPSession(a);
+    const compose = (text: string) =>
+      input.send('Input.imeSetComposition', {
+        text,
+        selectionStart: text.length,
+        selectionEnd: text.length,
+      });
+    await compose('に');
+    await compose('にほ');
+    await editorOf(b).click();
+    await b.keyboard.press('ControlOrMeta+Home');
+    if (where === 'in the same line') {
+      await b.keyboard.press('ArrowDown');
+    }
+    await b.keyboard.type('XY');
+    await expect.poll(() => textOf(a)).toContain('XY');
+    await compose('にほん');
+    await input.send('Input.insertText', { text: '日本' });
+    await a.keyboard.type('!');
+    expect(await expectSame(a, b)).toBe(
+      where === 'in the same line' ? 'first\nXYsecond 日本!' : 'XYfirst\nsecond 日本!',
+    );
+  });
+}
+
+test('the share panel fits on a phone', async ({ browser }) => {
+  const page = await openAs(browser, await backend.createDocument('A title that is too long for it'));
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.getByRole('button', { name: 'Share' }).click();
+  const box = await page.locator('.share-panel').boundingBox();
+  expect(box!.x).toBeGreaterThanOrEqual(0);
+  expect(box!.x + box!.width).toBeLessThanOrEqual(360);
+});
+
+test('an invalid link is explained', async ({ page }) => {
+  await page.goto('/#00000000-0000-4000-8000-000000000000.x.1.x');
+  await expect(page.getByRole('alert')).toContainText('This link is not valid, or it has expired');
+  await expect(editorOf(page)).toHaveAttribute('contenteditable', 'false');
+});
+
+test('20 writers with unreliable connections and a server crash converge', async ({ browser }) => {
+  test.setTimeout(120_000);
+  const seed = randomSeed();
+  const random = new Random(seed);
+  const token = await backend.createDocument();
+  const watcher = await openAs(browser, token);
+
+  const writers = await Promise.all(
+    Array.from({ length: 20 }, async () => {
+      let socket: WebSocket;
+      const client = new SyncClient({
+        token: await backend.invite(token),
+        outbox: new MemoryOutbox(),
+        listener: { onLoad() {}, onRemoteChanges() {}, onStatus() {} },
+        connect: () => (socket = new WebSocket(`${SERVER_URL}/ws`)) as Socket,
+      });
+      await client.start();
+      return { client, drop: () => socket.close() };
+    }),
+  );
+  await expect.poll(() => writers.every(({ client }) => client.status.editable)).toBe(true);
+
+  for (let step = 0; step < 4_000; step++) {
+    const { client, drop } = random.pick(writers);
+    if (random.next() < 0.01) {
+      drop();
+    }
+    const text = client.text();
+    const from = randomOffset(text, random);
+    const deleted = random.next() < 0.3 ? [...text.slice(from, from + 20)].slice(0, 10).join('') : '';
+    client.edit([{ from, to: from + deleted.length, insert: random.text(5) }]);
+    if (step === 2_000) {
+      await backend.kill();
+      void backend.start();
+    }
+    if (step % 10 === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }
+
+  await expect
+    .poll(() => writers.every(({ client }) => client.status.connection === 'live' && client.status.pending === 0), {
+      message: `all writers are synced, seed ${seed}`,
+      timeout: 60_000,
+    })
+    .toBe(true);
+  const reference = await openAs(browser, token);
+  const text = await expectSame(watcher, reference);
+  await expect
+    .poll(() => writers.filter(({ client }) => client.text() !== text).length, `seed ${seed}`)
+    .toBe(0);
+  expect(text.length).toBeGreaterThan(1_000);
+  writers.forEach(({ client }) => client.stop());
+});

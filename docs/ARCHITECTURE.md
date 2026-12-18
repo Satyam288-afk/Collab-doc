@@ -1,6 +1,6 @@
 # Collaborative text editor: architectural analysis
 
-Status, 2026-12-16: M0 to M5 are implemented (`crdt-core`, `conformance`, and a single-instance `server`). Everything else is a proposal.
+Status, 2026-12-17: M0 to M6 are implemented (`crdt-core`, `conformance`, a single-instance `server`, and the browser `client`). Everything else is a proposal.
 
 Claims in this document carry one of four labels where the difference matters:
 
@@ -87,11 +87,11 @@ Any instance can serve any document. Routing by document ID at the load balancer
 |---|---|---|
 | `crdt-core` | RGA, IDs, operations, causal buffer, snapshot codec | JDK only |
 | `server` | WebSocket, sessions, persistence, Redis, compaction | `crdt-core`, Spring |
-| `client/crdt` | TypeScript RGA | Nothing |
-| `client/sync` | Socket, queue, IndexedDB | `client/crdt` |
-| `client/ui` | React, CodeMirror, presence | `client/sync` |
+| `client/src/crdt` | TypeScript RGA | Nothing |
+| `client/src/sync` | Socket, queue, IndexedDB | `client/src/crdt` |
+| `client/src/ui` | React, CodeMirror, later presence | `client/src/sync` |
 | `conformance` | Shared test vectors in JSON | Nothing |
-| `loadtest` | Node harness reusing `client/sync` | `client/*` |
+| `loadtest` | Node harness reusing `client/src/sync` | `client/*` |
 
 ## 2. Data flow: two users insert at the same position
 
@@ -271,7 +271,17 @@ Weidner and Kleppmann [4] classify RGA the same way: forward non-interleaving is
 | Index ↔ ID (client only) | O(n) | O(log n) |
 | Memory per character | 98 bytes in Java (measured, JDK 25) | A few bytes in long runs |
 
-Start with the first. It is easy to reason about and becomes the reference oracle for anything faster. The server never needs index lookup. Move to blocks only if milestone M9 shows it matters. Runs are in the wire format from day one so that this change never alters the protocol.
+Start with the first. It is easy to reason about and becomes the reference oracle for anything faster. The server never needs index lookup.
+
+The TypeScript version is also a linked list. Cost of one operation in Node 22 on the M1 (measured, 300 random positions, text inserted in runs of 50):
+
+| Characters | Local insert, p50 / p95 | Remote insert with its editor position, p50 / p95 |
+|---|---|---|
+| 10,000 | 0.02 / 0.04 ms | 0.05 / 0.11 ms |
+| 100,000 | 0.26 / 0.54 ms | 0.50 / 1.00 ms |
+| 1,000,000 | 4.7 / 8.5 ms | 7.1 / 12.5 ms |
+
+A batch of remote operations needs only one walk over the list, however many it holds. Local edits need one walk per changed place, so an edit in thousands of places at once is slow in a large document. Move to blocks only if milestone M9 shows it matters. Runs are in the wire format from day one so that this change never alters the protocol.
 
 ## 4. Backend design
 
@@ -397,7 +407,11 @@ The last row is the honest limit of "PostgreSQL is the source of truth". With as
 
 ### 5.1 Client state
 
-Stored in IndexedDB: the replica snapshot, the cursor (highest contiguous `server_seq` applied), and the **outbox** of unacknowledged operations. An operation is written to the outbox before it is sent. The replica snapshot and its cursor are always written in one IndexedDB transaction; a cursor newer than its state would skip operations silently.
+Stored in IndexedDB since M6: the **outbox** of unacknowledged operations. After a page load the client reads the whole log from cursor 0 and then reapplies the outbox, so reloading needs the server.
+
+The first draft wrote each operation to the outbox *before* sending it. That adds the latency of a disk write to every keystroke and protects nothing: whichever of the two fails, the other still has the operation. The client now does both at once. What matters is the order *within* the outbox, since a missing operation blocks all later ones of its replica. IndexedDB runs writes to one store in order, so a crash can lose only the newest entries.
+
+To be added in M8: the replica snapshot and its cursor (highest contiguous `server_seq` applied), for opening a document without the server. The replica snapshot and its cursor are always written in one IndexedDB transaction; a cursor newer than its state would skip operations silently.
 
 ### 5.2 Reconnection
 
@@ -540,7 +554,12 @@ The local edit is applied to the replica immediately, with its final, permanent 
 
 The more likely source of double application is the editor binding. A remote change is written into CodeMirror, which fires a change event, which looks like typing and generates a new operation. Every remote transaction must carry an annotation that the local-change listener ignores.
 
-Other binding traps: CodeMirror positions are UTF-16 offsets while elements are code points; line endings must be normalised before operations are created; and input-method composition must not be interrupted by remote edits.
+Other binding traps, and what the client does about them:
+
+- **Offsets.** CodeMirror counts UTF-16 units while elements are code points. The TypeScript replica accepts UTF-16 offsets, so nothing is converted. A browser may report that only the second half of an emoji changed; the binding widens such a change to the whole character.
+- **Line breaks.** CodeMirror normally treats `\r\n` as one line break, while the document holds two characters. The binding makes `\n` the only line break and converts pasted text.
+- **Input methods.** A composition survived remote edits in the same line and in another one. This was tested with Chrome's simulated input method, not with real ones or on a phone.
+- **Detection.** After each remote change the client compares the lengths of editor and replica, and stops if they differ.
 
 **Undo** should reverse only your own edits. CodeMirror's history can exclude remote transactions, and an undone deletion becomes a new insert with new IDs, because tombstones never come back.
 
@@ -552,7 +571,9 @@ Other binding traps: CodeMirror positions are UTF-16 offsets while elements are 
 
 ### 7.5 Status shown to the user
 
-`Connecting`, `Synced`, `Saving (n pending)`, `Offline (n pending)`, `Error`. "Synced" appears only when the outbox is empty **and** the socket is live. A false "saved" is the worst bug this UI can have.
+"Saved" appears only when the outbox is empty **and** the socket is live. A false "saved" is the worst bug this UI can have. Otherwise the page says that it is opening, saving, offline with *n* changes kept on this device, or stopped. If IndexedDB fails, it says that closing the page would lose them, and the browser asks before closing.
+
+Text typed while offline is blue and turns black once everything is saved.
 
 ### 7.6 The CRDT exists twice
 
@@ -654,6 +675,17 @@ The full plan:
 | Resend after truncation | Deduplicated by `replica_progress` |
 | Join during heavy editing | No missed operations |
 
+**Client tests (M6).** Four layers, each covering what the one below cannot:
+
+| Layer | Covers |
+|---|---|
+| Shared vectors | Same algorithm as Java, all 208 cases |
+| Simulated network, 300 random sessions per run | Lost connections, data that arrives after a reconnect, closed pages, resending |
+| Editor binding, 3,000 random steps per run | Offsets, broken emoji, undo mixed with remote edits |
+| Chrome against the real server | Typing, pasting, composition, a killed server, a reload while offline, 20 writers with dropped connections |
+
+I injected 37 bugs, one at a time, and ran the first three layers: 31 were caught at first. The other six exposed gaps that are now closed, and all 37 are caught. The simulator itself had a gap too: a check on how often duplicates occur failed at zero, because real duplicates need data from an old connection to arrive *after* the new one, which it did not model.
+
 ### 8.4 Performance
 
 **Percentiles.** If p95 is 80 ms, 95% of samples took 80 ms or less. Percentiles cannot be averaged across machines; merge histograms. Report p50, p95, p99, maximum and sample count.
@@ -724,6 +756,8 @@ For production monitoring, compare a hash of replica state at equal `server_seq`
 
 **Memory is a limit today.** At 98 bytes per character, deleted ones included, a million-character document takes about 100 MB on every instance that has it open. Anyone with edit access can create one, and nothing stops them yet. Block storage (section 3.9) or a size limit must come before any public deployment.
 
+**An expired token strands its outbox.** A new link means a new user, and the server does not let one user continue another's replica. Someone who stays offline past the token's lifetime must copy their text by hand. Renewing a token for the same user would fix this.
+
 **Gap in the brief: authentication.** It specifies none, yet validation depends on knowing who owns a replica ID. I propose a minimal signed token with per-document access, and an `Origin` check on the WebSocket handshake. Full account management stays out of scope.
 
 **Out of scope for version 1:** rich text, tombstone removal, version history, multi-region.
@@ -735,10 +769,10 @@ For production monitoring, compare a hash of replica state at equal `server_seq`
 | D1 | jqwik version, given its policy on AI coding agents from 1.10 | **Decided 2026-12-16: pin 1.9.3**, which predates the policy |
 | D2 | Truncate the log, or archive it | Truncate with a retained tail |
 | D3 | RGA or Fugue | RGA, with interleaving documented |
-| D4 | CodeMirror 6 | Yes |
+| D4 | Editor component | **Decided 2026-12-17: CodeMirror 6**, as a view only |
 | D5 | Authentication | **Decided 2026-12-16: a minimal signed token** per user and document, without accounts |
 
-D2 to D4 are open.
+D2 and D3 are open.
 
 ## References
 
