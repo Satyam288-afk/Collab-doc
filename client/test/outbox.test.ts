@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
 import { expect, it } from 'vitest';
-import { IndexedDbOutbox } from '../src/sync/outbox.ts';
+import { IndexedDbCopy, IndexedDbOutbox } from '../src/sync/outbox.ts';
 import type { ClientOperation } from '../src/sync/wire.ts';
 
 const A = 'aaaaaaaa-0000-4000-8000-000000000000';
@@ -44,4 +44,37 @@ it('clears the entries of one token', async () => {
   await outbox.clear();
   expect(await outbox.load()).toEqual([]);
   expect(await other.load()).toHaveLength(1);
+});
+
+it('keeps one copy per token, replacing it each time', async () => {
+  const copy = new IndexedDbCopy('token', 'copies');
+  expect(await copy.load()).toBeNull();
+  await copy.save({ state: new Uint8Array([1]), cursor: 1, epoch: 1 });
+  await copy.save({ state: new Uint8Array([2, 3]), cursor: 2, epoch: 1 });
+  await new IndexedDbCopy('other token', 'copies').save({ state: new Uint8Array(), cursor: 9, epoch: 1 });
+  expect(await new IndexedDbCopy('token', 'copies').load()).toEqual({
+    state: new Uint8Array([2, 3]),
+    cursor: 2,
+    epoch: 1,
+  });
+});
+
+it('keeps unsent operations when a database from the first version is upgraded', async () => {
+  const old = indexedDB.open('upgrade', 1);
+  old.onupgradeneeded = () => {
+    const store = old.result.createObjectStore('outbox', { autoIncrement: true });
+    store.createIndex('scope', 'scope');
+    store.createIndex('operation', ['scope', 'replica', 'seq'], { unique: true });
+  };
+  const database = await new Promise<IDBDatabase>((resolve) => {
+    old.onsuccess = () => resolve(old.result);
+  });
+  const written = database.transaction('outbox', 'readwrite');
+  written.objectStore('outbox').add({ scope: 'token', ...entry(A, 1) });
+  await new Promise((resolve) => (written.oncomplete = resolve));
+  database.onversionchange = () => database.close();
+
+  expect(await new IndexedDbOutbox('token', 'upgrade').load()).toEqual([entry(A, 1)]);
+  await new IndexedDbCopy('token', 'upgrade').save({ state: new Uint8Array([1]), cursor: 1, epoch: 1 });
+  expect(await new IndexedDbCopy('token', 'upgrade').load()).toMatchObject({ cursor: 1 });
 });

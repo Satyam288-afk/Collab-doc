@@ -29,6 +29,7 @@ treat the rest as opaque. Put tokens in the URL fragment of a share link
 | Message | Meaning |
 |---|---|
 | `{"type":"ops","from":42,"replicas":[...],"ops":[...]}` | Operations 42, 43, ... of the log, always directly after the client's cursor |
+| `{"type":"snapshot","seq":40,"data":"UkdB..."}` | Replaces the client's state with operations 1 to 40, because the server no longer keeps some after the client's cursor. `data` is the snapshot format of `SnapshotCodec`, in Base64. Operations from 41 follow |
 | `{"type":"ready","seq":57,"epoch":1}` | The client is up to date and now receives live operations |
 | `{"type":"progress","replica":"...","clientSeq":7}` | Operations 1 to 7 of that replica are stored. Sent when a submission held duplicates or skipped a number |
 | `{"type":"pong"}` | Reply to `ping` |
@@ -61,7 +62,10 @@ Replica IDs are listed once per message in `replicas`; everywhere else a number 
 6. If nothing at all arrives within 10 seconds of a `ping`, treat the connection as lost and
    reconnect. A connection can stall without closing. Do not insist on the `pong` itself, which can
    queue behind a long catch-up.
-7. Keep at most a few thousand operations in flight. The server ends connections with 1013 when more
+7. On `snapshot`, replace your state with it, keeping your replica ID and operation numbers, then
+   apply your outbox again. Outbox entries may have to wait for characters in the operations that
+   follow. If any are still waiting at `ready`, the server lost what they refer to.
+8. Keep at most a few thousand operations in flight. The server ends connections with 1013 when more
    than 20,000 are waiting for one document.
 
 ## Close codes

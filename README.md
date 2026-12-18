@@ -14,7 +14,8 @@ A real-time collaborative text editor built on a custom RGA CRDT. Work in progre
 | M5 WebSocket server, one instance | Done |
 | M6 Browser editor | Done |
 | M7 Several server instances, Redis | Done |
-| M8 onwards | Not started |
+| M8 Snapshots, log compaction, opening offline | Done; storage measured in [ARCHITECTURE.md](docs/ARCHITECTURE.md#65-is-70-reduction-realistic) |
+| M9 | Not started |
 
 The design, proofs, roadmap and open decisions are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -85,6 +86,12 @@ npm --prefix client run e2e
 ```
 
 To replay a failing property, copy the seed from its output into `@Property(seed = "...")`.
+
+To repeat the storage measurement, which takes a few minutes:
+
+```bash
+./mvnw -pl server -am verify -DexcludedGroups= -Dgroups=measurement -Dtest=StorageMeasurementTest -Dsurefire.failIfNoSpecifiedTests=false
+```
 
 The build fails if line or branch coverage of `crdt-core` drops below 90%. The report is written to
 `crdt-core/target/site/jacoco/index.html`. The client has the same limit for `src/crdt` and `src/sync`.

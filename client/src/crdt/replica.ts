@@ -42,7 +42,7 @@ interface Node {
   next: Node | null;
 }
 
-const DEFAULT_MAX_PENDING = 10_000;
+export const DEFAULT_MAX_PENDING = 10_000;
 
 /**
  * One copy of a document, behaving exactly like `Replica` in crdt-core. It creates operations for
@@ -68,8 +68,12 @@ export class Replica {
   }
 
   /** `elements` must be in document order and include deleted ones. */
-  static restore(id: ReplicaId, elements: Iterable<Element>): Replica {
-    const replica = new Replica(id);
+  static restore(
+    id: ReplicaId,
+    elements: Iterable<Element>,
+    maxPending = DEFAULT_MAX_PENDING,
+  ): Replica {
+    const replica = new Replica(id, maxPending);
     let last = replica.root;
     for (const { counter, replica: author, char } of elements) {
       if (replica.find({ counter, replica: author })) {

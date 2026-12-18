@@ -1,8 +1,11 @@
 package collab.server.session;
 
 import collab.server.log.ClientOperation;
+import collab.server.log.DocumentLoader;
+import collab.server.log.LogTruncatedException;
 import collab.server.log.LoggedOperation;
 import collab.server.log.OperationLog;
+import collab.server.log.Snapshot;
 import collab.server.protocol.MessageCodec;
 import java.util.List;
 import java.util.UUID;
@@ -35,8 +38,13 @@ public final class DocumentSessions {
         }
         long sent = cursor;
         while (client.isOpen()) {
-            List<LoggedOperation> page =
-                    log.readAfter(documentId, sent, DocumentSession.PAGE_SIZE);
+            List<LoggedOperation> page;
+            try {
+                page = log.readAfter(documentId, sent, DocumentSession.PAGE_SIZE);
+            } catch (LogTruncatedException e) {
+                sent = sendSnapshot(client, documentId);
+                continue;
+            }
             if (page.size() < DocumentSession.PAGE_SIZE) {
                 subscribe(client, documentId, sent);
                 return;
@@ -44,6 +52,13 @@ public final class DocumentSessions {
             client.sendAndWait(MessageCodec.operations(page));
             sent += page.size();
         }
+    }
+
+    /** Replaces the client's state with the newest snapshot, and returns its position. */
+    private long sendSnapshot(ClientConnection client, UUID documentId) {
+        Snapshot snapshot = new DocumentLoader(log).newestReadableSnapshot(documentId);
+        client.sendAndWait(MessageCodec.snapshot(snapshot.upToSeq(), snapshot.state()));
+        return snapshot.upToSeq();
     }
 
     private void subscribe(ClientConnection client, UUID documentId, long cursor) {

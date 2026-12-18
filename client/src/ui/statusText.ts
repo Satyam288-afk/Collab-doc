@@ -18,6 +18,10 @@ export function statusText(status: SyncStatus): string {
   if (connection === 'live') {
     return pending === 0 ? 'Saved' : 'Saving…';
   }
+  if (connection === 'connecting') {
+    // Opened from this device's copy, and not yet in touch with the server.
+    return pending === 0 ? 'Connecting…' : `Connecting. ${count(pending)} kept on this device`;
+  }
   if (pending === 0) {
     return 'Offline. You can keep writing';
   }

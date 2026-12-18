@@ -9,6 +9,7 @@ import collab.crdt.ReplicaId;
 import collab.server.log.ClientOperation;
 import collab.server.log.LoggedOperation;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
@@ -189,6 +190,15 @@ public final class MessageCodec {
             return replicas.size() - 1;
         }
         return index;
+    }
+
+    /** Replaces the client's state with the first {@code seq} operations of the log. */
+    public static String snapshot(long seq, byte[] state) {
+        return JSON.createObjectNode()
+                .put("type", "snapshot")
+                .put("seq", seq)
+                .put("data", Base64.getEncoder().encodeToString(state))
+                .toString();
     }
 
     public static String ready(long seq, int epoch) {

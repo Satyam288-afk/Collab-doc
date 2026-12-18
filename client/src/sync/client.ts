@@ -1,6 +1,7 @@
-import { split, type ReplicaId } from '../crdt/operation.ts';
-import { Replica, type TextChange } from '../crdt/replica.ts';
-import type { OutboxStore } from './outbox.ts';
+import { isInsidePair, split, type ReplicaId } from '../crdt/operation.ts';
+import { DEFAULT_MAX_PENDING, Replica, type TextChange } from '../crdt/replica.ts';
+import { decodeSnapshot, encodeSnapshot } from '../crdt/snapshot.ts';
+import type { CopyStore, LocalCopy, OutboxStore } from './outbox.ts';
 import {
   decodeServerMessage,
   encodeHello,
@@ -49,6 +50,7 @@ export interface Socket {
 export interface SyncOptions {
   readonly token: string;
   readonly outbox: OutboxStore;
+  readonly copy: CopyStore;
   readonly listener: SyncListener;
   readonly connect: () => Socket;
 }
@@ -61,6 +63,8 @@ const FIRST_RETRY_MS = 500;
 const MAX_RETRY_MS = 30_000;
 /** Keeps a long offline session from exceeding what the server is willing to queue. */
 const MAX_IN_FLIGHT = 2_000;
+/** How often the local copy may be rewritten. Each time encodes the whole document. */
+const COPY_INTERVAL_MS = 2_000;
 
 /**
  * Keeps one document in step with the server, following docs/PROTOCOL.md.
@@ -68,6 +72,28 @@ const MAX_IN_FLIGHT = 2_000;
  * Local edits are applied at once and stay in the outbox until the server sends them back. After
  * any interruption the client reconnects and resends the outbox, which is always safe.
  */
+/** At most one change that turns `before` into `after`, never splitting a character. */
+export function difference(before: string, after: string): TextChange[] {
+  const shorter = Math.min(before.length, after.length);
+  let start = 0;
+  while (start < shorter && before[start] === after[start]) {
+    start++;
+  }
+  if (isInsidePair(before, start) || isInsidePair(after, start)) {
+    start--;
+  }
+  let end = 0;
+  while (end < shorter - start && before.at(-1 - end) === after.at(-1 - end)) {
+    end++;
+  }
+  if (isInsidePair(before, before.length - end) || isInsidePair(after, after.length - end)) {
+    end--;
+  }
+  const to = before.length - end;
+  const insert = after.slice(start, after.length - end);
+  return start === to && insert === '' ? [] : [{ from: start, to, insert }];
+}
+
 export class SyncClient {
   private readonly options: SyncOptions;
   /** Never reused after a page load: two writers with one ID would corrupt the document. */
@@ -87,6 +113,8 @@ export class SyncClient {
   private connection: SyncStatus['connection'] = 'connecting';
   private problem: Problem | null = null;
   private storedHere = true;
+  private copiedAt = 0;
+  private copyTimer: ReturnType<typeof setTimeout> | undefined;
 
   private failures = 0;
   private liveSince = 0;
@@ -99,20 +127,50 @@ export class SyncClient {
   }
 
   async start(): Promise<void> {
-    try {
-      this.outbox = await this.options.outbox.load();
-    } catch {
-      this.storedHere = false;
+    const [outbox, copy] = await Promise.all([
+      this.options.outbox.load().catch(() => {
+        this.storedHere = false;
+        return [];
+      }),
+      this.options.copy.load().catch(() => null),
+    ]);
+    this.outbox = outbox;
+    if (copy && this.connection !== 'stopped') {
+      this.openCopy(copy);
     }
     if (this.connection !== 'stopped') {
       this.connect();
     }
   }
 
+  /**
+   * Shows the document at once, even if the server cannot be reached. The copy can be older than
+   * some outbox entries, so those may have to wait for the characters that the catch-up brings.
+   */
+  private openCopy({ state, cursor, epoch }: LocalCopy): void {
+    try {
+      this.replica = this.restore(state);
+    } catch (error) {
+      console.warn('Ignoring an unreadable local copy', error);
+      return;
+    }
+    this.cursor = this.copiedAt = cursor;
+    this.epoch = epoch;
+    this.apply(this.outbox, true);
+    this.loaded = true;
+    this.options.listener.onLoad(this.replica.text());
+  }
+
+  /** Our own outbox entries may all have to wait, so they must never fill the buffer. */
+  private restore(state: Uint8Array): Replica {
+    return decodeSnapshot(state, this.replica.id, DEFAULT_MAX_PENDING + this.outbox.length);
+  }
+
   stop(): void {
     this.connection = 'stopped';
     this.disconnect();
     clearTimeout(this.retryTimer);
+    clearTimeout(this.copyTimer);
   }
 
   get status(): SyncStatus {
@@ -205,6 +263,8 @@ export class SyncClient {
         this.onReady(message.seq, message.epoch);
       } else if (message.type === 'progress') {
         this.onProgress(message.replica, message.clientSeq);
+      } else if (message.type === 'snapshot') {
+        this.onSnapshot(message.seq, message.state);
       }
     } catch (error) {
       // The document may be half updated, so continuing could show or send something wrong.
@@ -217,10 +277,7 @@ export class SyncClient {
     if (from !== this.cursor + 1) {
       throw new Error(`received operation ${from} after ${this.cursor}`);
     }
-    const changes = this.apply(entries);
-    if (!changes) {
-      throw new Error('an operation refers to a character that was never sent');
-    }
+    const changes = this.apply(entries, false);
     this.cursor += entries.length;
     // Our own operations come back in order, so the last one confirms all before it.
     this.confirm(new Map(entries.map(({ replica, seq }) => [replica, seq])));
@@ -231,11 +288,34 @@ export class SyncClient {
     this.notify();
   }
 
-  /** Returns null if an operation refers to an unknown character. */
-  private apply(entries: readonly ClientOperation[]): TextChange[] | null {
+  /**
+   * @param mayWait whether an operation may wait for a character still to come. Never true for
+   *     the server's log, which always delivers what an operation refers to before it.
+   */
+  private apply(entries: readonly ClientOperation[], mayWait: boolean): TextChange[] {
     const { results, changes } = this.replica.receive(entries.map((entry) => entry.operation));
-    const complete = results.every((result) => result === 'applied' || result === 'duplicate');
-    return complete ? changes : null;
+    if (results.includes('buffer-full') || (!mayWait && results.includes('buffered'))) {
+      throw new Error('an operation refers to a character that was never sent');
+    }
+    return changes;
+  }
+
+  /**
+   * The server no longer has the operations after our cursor, only their combined effect. Our own
+   * unconfirmed operations are applied again on top of it, under the same replica ID.
+   */
+  private onSnapshot(seq: number, state: Uint8Array): void {
+    if (seq <= this.cursor) {
+      throw new Error(`snapshot at ${seq}, but received operations up to ${this.cursor}`);
+    }
+    const before = this.replica.text();
+    this.replica = this.restore(state);
+    this.cursor = seq;
+    this.apply(this.outbox, true);
+    if (this.loaded) {
+      this.options.listener.onRemoteChanges(difference(before, this.replica.text()));
+    }
+    this.notify();
   }
 
   private onReady(seq: number, epoch: number): void {
@@ -246,14 +326,15 @@ export class SyncClient {
     this.connection = 'live';
     this.liveSince = Date.now();
     if (!this.loaded) {
-      // Left over from earlier page loads. The log now contains everything they depend on.
-      const complete = this.apply(this.outbox);
+      // Left over from earlier page loads.
+      this.apply(this.outbox, true);
       this.loaded = true;
       this.options.listener.onLoad(this.replica.text());
-      if (!complete) {
-        this.fail('refused');
-        return;
-      }
+    }
+    // Everything our operations refer to has been delivered by now, or has been lost by the server.
+    if (this.replica.pendingCount > 0) {
+      this.fail('refused');
+      return;
     }
     this.sendWaiting();
     this.notify();
@@ -372,6 +453,27 @@ export class SyncClient {
   }
 
   private notify(): void {
+    this.scheduleCopy();
     this.options.listener.onStatus(this.status);
+  }
+
+  /**
+   * Only while nothing is pending is the replica exactly the server's state at the cursor. A copy
+   * with unconfirmed text in it could show text after a reload that nobody else will ever see.
+   */
+  private scheduleCopy(): void {
+    if (this.copyTimer !== undefined || !this.loaded || this.cursor === this.copiedAt) {
+      return;
+    }
+    this.copyTimer = setTimeout(() => {
+      this.copyTimer = undefined;
+      const pending = this.outbox.length > 0 || this.replica.pendingCount > 0;
+      if (this.connection === 'stopped' || pending || !this.loaded) {
+        return;
+      }
+      const copy = { state: encodeSnapshot(this.replica), cursor: this.cursor, epoch: this.epoch };
+      this.copiedAt = copy.cursor;
+      this.options.copy.save(copy).catch((error) => console.warn('No local copy saved', error));
+    }, COPY_INTERVAL_MS);
   }
 }

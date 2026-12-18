@@ -1,7 +1,8 @@
 import type { ReplicaId } from '../src/crdt/operation.ts';
 import { Replica } from '../src/crdt/replica.ts';
+import { encodeSnapshot } from '../src/crdt/snapshot.ts';
 import type { Socket } from '../src/sync/client.ts';
-import type { OutboxStore } from '../src/sync/outbox.ts';
+import type { CopyStore, LocalCopy, OutboxStore } from '../src/sync/outbox.ts';
 import {
   decodeServerMessage,
   encodeOperations,
@@ -60,6 +61,10 @@ export class FakeServer {
   log: ClientOperation[] = [];
   epoch = 1;
   duplicates = 0;
+  snapshotsSent = 0;
+  /** Operations up to here are gone; clients behind it receive the newest snapshot. */
+  floor = 0;
+  snapshot: { seq: number; state: Uint8Array } | null = null;
   replica = new Replica(SERVER_REPLICA);
 
   readonly connect = (): FakeSocket => {
@@ -72,10 +77,18 @@ export class FakeServer {
     return this.sockets.at(-1)!;
   }
 
+  /** Snapshots the whole log and forgets what the previous snapshot covered, as the server does. */
+  compact(): void {
+    this.floor = this.snapshot?.seq ?? 0;
+    this.snapshot = { seq: this.log.length, state: encodeSnapshot(this.replica) };
+  }
+
   /** Loses everything after the first `kept` operations, like a restored backup. */
   restoreBackup(kept: number): void {
     const operations = this.log.slice(0, kept);
     this.log = [];
+    this.floor = 0;
+    this.snapshot = null;
     this.progress.clear();
     this.replica = new Replica(SERVER_REPLICA);
     this.epoch++;
@@ -138,7 +151,14 @@ export class FakeServer {
         socket.toClient.push({ close: 4409 });
         return;
       }
-      for (let from = cursor; from < this.log.length; from += 3) {
+      let from = cursor;
+      if (from < this.floor) {
+        const { seq, state } = this.snapshot!;
+        this.send(socket, { type: 'snapshot', seq, data: Buffer.from(state).toString('base64') });
+        this.snapshotsSent++;
+        from = seq;
+      }
+      for (; from < this.log.length; from += 3) {
         this.sendOperations(socket, from, this.log.slice(from, from + 3));
       }
       this.send(socket, { type: 'ready', seq: this.log.length, epoch: this.epoch });
@@ -184,6 +204,20 @@ export class FakeServer {
 
   send(socket: FakeSocket, message: object): void {
     socket.toClient.push(JSON.stringify(message));
+  }
+}
+
+export class MemoryCopy implements CopyStore {
+  copy: LocalCopy | null = null;
+  saves = 0;
+
+  async load(): Promise<LocalCopy | null> {
+    return this.copy;
+  }
+
+  async save(copy: LocalCopy): Promise<void> {
+    this.copy = copy;
+    this.saves++;
   }
 }
 
