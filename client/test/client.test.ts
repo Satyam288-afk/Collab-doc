@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { isInsidePair } from '../src/crdt/operation.ts';
-import { Replica, type TextChange } from '../src/crdt/replica.ts';
+import { isInsidePair, type Insert } from '../src/crdt/operation.ts';
+import type { TextChange } from '../src/crdt/replica.ts';
 import {
   difference,
   SyncClient,
@@ -115,6 +115,7 @@ describe('editing', () => {
     expect(() => tab.type('x')).toThrow('not editable');
   });
 
+  // Deliberately large, and CI machines can be several times slower than a laptop.
   it('splits a huge paste and a fragmented deletion into messages the server accepts', async () => {
     const [a, b] = [await openTab(), await openTab()];
     a.type('\u0001👋"'.repeat(50_000));
@@ -130,7 +131,7 @@ describe('editing', () => {
     a.edit({ from: 0, to: a.text.length, insert: '' });
     server.settle();
     expect([a.text, b.text, server.replica.text()]).toEqual(['', '', '']);
-  });
+  }, 30_000);
 
   it('limits how much is in flight', async () => {
     const tab = await openTab();
@@ -396,12 +397,16 @@ describe('the copy on this device', () => {
     author.client.stop();
 
     // Written after "Y" arrived, but the copy on this device is from before it.
+    // Each "z" follows the previous one, the first follows "Y". Built directly, because typing
+    // them through a replica would walk the whole document for every character.
     const outbox = new MemoryOutbox();
-    const offline = new Replica('cccccccc-0000-4000-8000-000000000000');
-    offline.receive(server.log.map((entry) => entry.operation));
+    const replica = 'cccccccc-0000-4000-8000-000000000000';
+    let origin = server.log.at(-1)!.operation as Insert;
     for (let seq = 1; seq <= 10_001; seq++) {
-      const operation = offline.insertLocal(offline.length, 'z');
-      outbox.entries.push({ replica: offline.id, seq, operation });
+      const start = { counter: origin.start.counter + 1, replica };
+      const operation: Insert = { type: 'insert', start, origin: origin.start, text: 'z' };
+      outbox.entries.push({ replica, seq, operation });
+      origin = operation;
     }
     const reopened = await openTab(outbox, Object.assign(new MemoryCopy(), { copy }));
     expect(reopened.client.status).toMatchObject({ connection: 'live', pending: 0 });

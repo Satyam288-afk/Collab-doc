@@ -92,20 +92,30 @@ export class FakeServer {
     this.progress.clear();
     this.replica = new Replica(SERVER_REPLICA);
     this.epoch++;
-    operations.forEach((operation) => this.append(operation));
+    this.append(operations);
   }
 
-  append(entry: ClientOperation): boolean {
-    if (entry.seq !== (this.progress.get(entry.replica) ?? 0) + 1) {
-      return false;
+  /**
+   * Stores each entry that is next in line for its replica, and returns the others. All are
+   * applied together, since applying one at a time walks the document once each.
+   */
+  append(entries: readonly ClientOperation[]): ClientOperation[] {
+    const skipped: ClientOperation[] = [];
+    const accepted: ClientOperation[] = [];
+    for (const entry of entries) {
+      if (entry.seq === (this.progress.get(entry.replica) ?? 0) + 1) {
+        this.progress.set(entry.replica, entry.seq);
+        accepted.push(entry);
+      } else {
+        skipped.push(entry);
+      }
     }
-    const [result] = this.replica.receive([entry.operation]).results;
-    if (result === 'buffered') {
+    const { results } = this.replica.receive(accepted.map((entry) => entry.operation));
+    if (results.includes('buffered')) {
       throw new Error('a client referred to a character that the log does not have');
     }
-    this.progress.set(entry.replica, entry.seq);
-    this.log.push(entry);
-    return true;
+    this.log.push(...accepted);
+    return skipped;
   }
 
   /** Moves one thing on this connection. Returns false if there was nothing to move. */
@@ -177,7 +187,7 @@ export class FakeServer {
     const message = decodeServerMessage(JSON.stringify({ ...JSON.parse(data), from: 1 }));
     const entries = message.type === 'ops' ? message.operations : [];
     const before = this.log.length;
-    const skipped = entries.filter((entry) => !this.append(entry));
+    const skipped = this.append(entries);
     this.duplicates += skipped.length;
     const stored = this.log.slice(before);
     if (stored.length > 0) {
