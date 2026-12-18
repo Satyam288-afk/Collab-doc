@@ -68,6 +68,10 @@ final class RgaList {
         return Optional.empty();
     }
 
+    boolean contains(ElementId id) {
+        return index.containsKey(id);
+    }
+
     /** Returns whether the state changed. */
     boolean apply(Operation operation) {
         return operation instanceof Insert insert

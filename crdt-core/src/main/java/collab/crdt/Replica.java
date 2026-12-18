@@ -78,6 +78,29 @@ public final class Replica {
         return delete;
     }
 
+    /**
+     * Why a correct author could not have created this new operation, given that they had seen
+     * nothing beyond this state; empty if it is acceptable. A server must ask this before it stores
+     * an operation, because one bad entry in a permanent log would break every replica that reads it.
+     */
+    public Optional<String> problemWith(Operation operation) {
+        Optional<ElementId> missing = list.firstMissing(operation);
+        if (missing.isPresent()) {
+            return Optional.of("refers to unknown character " + missing.get());
+        }
+        if (operation instanceof Insert insert) {
+            if (insert.start().counter() > list.maxCounter() + 1) {
+                return Optional.of("counter " + insert.start().counter() + " skips ahead");
+            }
+            for (int i = 0; i < insert.length(); i++) {
+                if (list.contains(insert.start().plus(i))) {
+                    return Optional.of("reuses ID " + insert.start().plus(i));
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
     public ReceiveResult receive(Operation operation) {
         Optional<ElementId> missing = list.firstMissing(operation);
         if (missing.isPresent()) {
@@ -116,8 +139,7 @@ public final class Replica {
             if (!(queue.remove() instanceof Insert insert)) {
                 continue;
             }
-            int length = insert.text().codePointCount(0, insert.text().length());
-            for (int i = 0; i < length; i++) {
+            for (int i = 0; i < insert.length(); i++) {
                 Set<Operation> ready = waitingFor.remove(insert.start().plus(i));
                 if (ready == null) {
                     continue;

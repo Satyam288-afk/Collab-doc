@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -23,6 +24,23 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 public final class OperationLog {
 
+    /** An operation and the authenticated user who sent it. */
+    public record Submitted(String userId, ClientOperation operation) {
+    }
+
+    /** The document's own rules, applied while the document is locked. */
+    public interface Admission {
+
+        /** Called once, first. Operations up to {@code head} are committed and can be read. */
+        void lockedAt(long head);
+
+        /** Why a new operation must not be stored. If empty, it becomes part of the document. */
+        Optional<String> problemWith(ClientOperation operation);
+    }
+
+    private record Progress(String userId, long clientSeq) {
+    }
+
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
 
@@ -36,28 +54,44 @@ public final class OperationLog {
     }
 
     /**
-     * Stores the operations that are new and next in line for their replica, all or none.
+     * Stores the operations that are new, next in line for their replica, owned by the submitting
+     * user and admitted by {@code admission}. Those are stored all together or not at all.
      *
      * <p>If this throws, the outcome is unknown: the commit may have succeeded just before the
      * connection was lost. Submitting the same operations again is always safe.
      */
-    public AppendResult append(UUID documentId, List<ClientOperation> batch) {
+    public AppendResult append(UUID documentId, List<Submitted> batch, Admission admission) {
         return transaction.execute(status -> {
             // Held until commit. The next writer then reads this one's head and progress, so
             // numbers are assigned in commit order and duplicates cannot race each other.
             long head = lockHead(documentId);
-            Map<ReplicaId, Long> progress = readProgress(documentId, batch);
+            Map<ReplicaId, Progress> progress = readProgress(documentId, batch);
+            admission.lockedAt(head);
             List<LoggedOperation> accepted = new ArrayList<>();
-            for (ClientOperation operation : batch) {
-                if (operation.clientSeq() == progress.get(operation.replica()) + 1) {
-                    accepted.add(new LoggedOperation(head + accepted.size() + 1, operation));
-                    progress.put(operation.replica(), operation.clientSeq());
+            Map<ReplicaId, String> refused = new HashMap<>();
+            for (Submitted submitted : batch) {
+                ClientOperation operation = submitted.operation();
+                ReplicaId replica = operation.replica();
+                Progress current = progress.computeIfAbsent(
+                        replica, key -> new Progress(submitted.userId(), 0));
+                if (!current.userId().equals(submitted.userId())) {
+                    refused.put(replica, "replica belongs to another user");
+                } else if (operation.clientSeq() == current.clientSeq() + 1) {
+                    Optional<String> problem = admission.problemWith(operation);
+                    if (problem.isPresent()) {
+                        refused.put(replica, problem.get());
+                    } else {
+                        accepted.add(new LoggedOperation(head + accepted.size() + 1, operation));
+                        progress.put(replica, new Progress(current.userId(), operation.clientSeq()));
+                    }
                 }
             }
             if (!accepted.isEmpty()) {
                 write(documentId, accepted, progress);
             }
-            return new AppendResult(accepted, progress);
+            Map<ReplicaId, Long> lastSeqs = new HashMap<>();
+            progress.forEach((replica, value) -> lastSeqs.put(replica, value.clientSeq()));
+            return new AppendResult(accepted, lastSeqs, refused);
         });
     }
 
@@ -69,23 +103,26 @@ public final class OperationLog {
                 .orElseThrow(() -> new DocumentNotFoundException(documentId));
     }
 
-    private Map<ReplicaId, Long> readProgress(UUID documentId, List<ClientOperation> batch) {
-        Map<ReplicaId, Long> progress = new HashMap<>();
-        batch.forEach(operation -> progress.put(operation.replica(), 0L));
-        UUID[] replicas = progress.keySet().stream().map(ReplicaId::value).toArray(UUID[]::new);
+    private Map<ReplicaId, Progress> readProgress(UUID documentId, List<Submitted> batch) {
+        Map<ReplicaId, Progress> progress = new HashMap<>();
+        UUID[] replicas = batch.stream()
+                .map(submitted -> submitted.operation().replica().value())
+                .distinct()
+                .toArray(UUID[]::new);
         jdbc.query("""
-                SELECT replica_id, last_client_seq FROM replica_progress
+                SELECT replica_id, user_id, last_client_seq FROM replica_progress
                 WHERE doc_id = ? AND replica_id = ANY (?)
                 """,
                 row -> {
-                    progress.put(readReplica(row), row.getLong("last_client_seq"));
+                    progress.put(readReplica(row), new Progress(
+                            row.getString("user_id"), row.getLong("last_client_seq")));
                 },
                 documentId, replicas);
         return progress;
     }
 
     private void write(
-            UUID documentId, List<LoggedOperation> accepted, Map<ReplicaId, Long> progress) {
+            UUID documentId, List<LoggedOperation> accepted, Map<ReplicaId, Progress> progress) {
         jdbc.batchUpdate("""
                 INSERT INTO operations (doc_id, server_seq, replica_id, client_seq, payload)
                 VALUES (?, ?, ?, ?, ?)
@@ -102,14 +139,16 @@ public final class OperationLog {
         List<ReplicaId> advanced =
                 accepted.stream().map(logged -> logged.operation().replica()).distinct().toList();
         jdbc.batchUpdate("""
-                INSERT INTO replica_progress (doc_id, replica_id, last_client_seq) VALUES (?, ?, ?)
+                INSERT INTO replica_progress (doc_id, replica_id, user_id, last_client_seq)
+                VALUES (?, ?, ?, ?)
                 ON CONFLICT (doc_id, replica_id)
                 DO UPDATE SET last_client_seq = excluded.last_client_seq
                 """,
                 advanced, advanced.size(), (statement, replica) -> {
                     statement.setObject(1, documentId);
                     statement.setObject(2, replica.value());
-                    statement.setLong(3, progress.get(replica));
+                    statement.setString(3, progress.get(replica).userId());
+                    statement.setLong(4, progress.get(replica).clientSeq());
                 });
         jdbc.update("UPDATE documents SET head_seq = ? WHERE id = ?",
                 accepted.get(accepted.size() - 1).serverSeq(), documentId);
@@ -130,6 +169,14 @@ public final class OperationLog {
             }
         }
         return operations;
+    }
+
+    /** Changes only when an operator restores the database, since cursors then stop being valid. */
+    public int epoch(UUID documentId) {
+        return jdbc.queryForList("SELECT log_epoch FROM documents WHERE id = ?", Integer.class, documentId)
+                .stream()
+                .findFirst()
+                .orElseThrow(() -> new DocumentNotFoundException(documentId));
     }
 
     public long headSeq(UUID documentId) {

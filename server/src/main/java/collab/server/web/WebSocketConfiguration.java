@@ -1,0 +1,96 @@
+package collab.server.web;
+
+import collab.server.CollabProperties;
+import collab.server.auth.AccessTokens;
+import collab.server.log.OperationLog;
+import collab.server.session.DocumentSessions;
+import java.time.Clock;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.sql.DataSource;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.web.socket.config.annotation.EnableWebSocket;
+import org.springframework.web.socket.config.annotation.WebSocketConfigurer;
+import org.springframework.web.socket.server.standard.ServletServerContainerFactoryBean;
+
+@Configuration
+@EnableWebSocket
+class WebSocketConfiguration {
+
+    /** Tomcat reserves this much for every connection, so larger pastes are split by the client. */
+    private static final int MAX_MESSAGE_CHARS = 64 * 1024;
+
+    /**
+     * We use no binary messages, but Tomcat also decodes text through this buffer. If a character's
+     * bytes do not fit, it waits forever without an error.
+     */
+    private static final int DECODING_BUFFER_BYTES = 8 * 1024;
+
+    @Bean
+    OperationLog operationLog(DataSource dataSource) {
+        return new OperationLog(dataSource);
+    }
+
+    @Bean
+    AccessTokens accessTokens(CollabProperties properties) {
+        return new AccessTokens(
+                properties.tokenSecret(), properties.tokenLifetime(), Clock.systemUTC());
+    }
+
+    /** Session tasks block on the database, so more threads than connections would only wait. */
+    @Bean
+    ExecutorService sessionPool(@Value("${spring.datasource.hikari.maximum-pool-size}") int size) {
+        return Executors.newFixedThreadPool(size, named("session-"));
+    }
+
+    /** Unbounded, because each client that reads slowly may block one thread for a few seconds. */
+    @Bean
+    ExecutorService connectionPool() {
+        return Executors.newCachedThreadPool(named("connection-"));
+    }
+
+    @Bean
+    ScheduledExecutorService timer() {
+        return Executors.newSingleThreadScheduledExecutor(named("timer-"));
+    }
+
+    private static ThreadFactory named(String prefix) {
+        AtomicInteger number = new AtomicInteger();
+        return task -> {
+            Thread thread = new Thread(task, prefix + number.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        };
+    }
+
+    @Bean
+    DocumentSessions documentSessions(OperationLog log, ExecutorService sessionPool) {
+        return new DocumentSessions(log, sessionPool);
+    }
+
+    @Bean
+    ServletServerContainerFactoryBean webSocketContainer() {
+        ServletServerContainerFactoryBean container = new ServletServerContainerFactoryBean();
+        container.setMaxTextMessageBufferSize(MAX_MESSAGE_CHARS);
+        container.setMaxBinaryMessageBufferSize(DECODING_BUFFER_BYTES);
+        return container;
+    }
+
+    @Bean
+    WebSocketConfigurer webSocketRoutes(
+            DocumentSessions sessions,
+            AccessTokens tokens,
+            CollabProperties properties,
+            ExecutorService connectionPool,
+            ScheduledExecutorService timer) {
+        return registry -> registry
+                .addHandler(new CollabWebSocketHandler(
+                        sessions, tokens, properties, connectionPool, timer), "/ws")
+                .setAllowedOrigins(properties.allowedOrigins().toArray(String[]::new));
+    }
+}

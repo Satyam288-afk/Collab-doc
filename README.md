@@ -11,9 +11,27 @@ A real-time collaborative text editor built on a custom RGA CRDT. Work in progre
 | M2 Property tests | Done: six properties, 10,000 random histories each per build |
 | M3 Snapshots and shared vectors | Done. The vectors are in [conformance](conformance/README.md) |
 | M4 PostgreSQL operation log | Done |
-| M5 onwards | Not started |
+| M5 WebSocket server, one instance | Done |
+| M6 onwards | Not started |
 
 The design, proofs, roadmap and open decisions are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Run the server
+
+```bash
+docker compose up -d --wait
+```
+
+```bash
+./mvnw -DskipTests package
+```
+
+```bash
+COLLAB_TOKEN_SECRET="$(openssl rand -hex 32)" java -jar server/target/server-0.1.0-SNAPSHOT.jar
+```
+
+It listens on port 8080. There is no user interface yet; [docs/PROTOCOL.md](docs/PROTOCOL.md) describes
+how to create a document and connect. A new secret invalidates every existing token.
 
 ## Build and test
 

@@ -1,5 +1,6 @@
 package collab.server.log;
 
+import static collab.server.log.TestDatabase.append;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -7,10 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import collab.crdt.ReplicaId;
 import com.zaxxer.hikari.HikariDataSource;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Proxy;
 import java.sql.Connection;
-import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -24,7 +22,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 @Timeout(120)
@@ -38,39 +35,18 @@ class OperationLogFailureTest {
     void retryAfterALostCommitReplyDoesNotDuplicate() {
         try (HikariDataSource pool = TestDatabase.connect()) {
             OperationLog healthy = new OperationLog(pool);
-            OperationLog losesReply = new OperationLog(commitThenFail(pool));
+            OperationLog losesReply = new OperationLog(
+                    TestDatabase.failingCommits(pool, () -> true, true));
             healthy.createDocument(document, "Test");
             List<ClientOperation> edits = alice.editAtRandom(3);
 
-            assertThrows(RuntimeException.class, () -> losesReply.append(document, edits));
+            assertThrows(RuntimeException.class, () -> append(losesReply, document, edits));
 
-            AppendResult retry = healthy.append(document, edits);
+            AppendResult retry = append(healthy, document, edits);
             assertEquals(List.of(), retry.appended());
             assertEquals(Map.of(alice.replica.id(), 3L), retry.progress());
             assertEquals(3, healthy.headSeq(document));
         }
-    }
-
-    private static DataSource commitThenFail(DataSource target) {
-        return new DelegatingDataSource(target) {
-            @Override
-            public Connection getConnection() throws SQLException {
-                Connection real = super.getConnection();
-                return (Connection) Proxy.newProxyInstance(
-                        Connection.class.getClassLoader(), new Class<?>[] {Connection.class},
-                        (proxy, method, arguments) -> {
-                            try {
-                                Object result = method.invoke(real, arguments);
-                                if (method.getName().equals("commit")) {
-                                    throw new SQLException("connection lost", "08006");
-                                }
-                                return result;
-                            } catch (InvocationTargetException e) {
-                                throw e.getCause();
-                            }
-                        });
-            }
-        };
     }
 
     @Test
@@ -88,7 +64,7 @@ class OperationLogFailureTest {
                 assertEquals(1, statement.executeUpdate());
             }
             Future<AppendResult> waiting =
-                    thread.submit(() -> log.append(document, List.of(alice.type("a"))));
+                    thread.submit(() -> append(log, document, List.of(alice.type("a"))));
             assertThrows(TimeoutException.class, () -> waiting.get(300, TimeUnit.MILLISECONDS));
 
             dying.unwrap(Connection.class).abort(Runnable::run);
@@ -134,13 +110,13 @@ class OperationLogFailureTest {
 
             try (HikariDataSource pool = connectAfterRestart(database)) {
                 OperationLog log = new OperationLog(pool);
-                Map<ReplicaId, Long> stored = log.append(document,
+                Map<ReplicaId, Long> stored = append(log, document,
                         outboxes.stream().map(outbox -> outbox.get(0)).toList()).progress();
                 for (int i = 0; i < writers; i++) {
                     long survived = stored.get(typists.get(i).replica.id());
                     assertTrue(survived >= acknowledged.get(i).get(),
                             "acknowledged " + acknowledged.get(i).get() + ", stored " + survived);
-                    log.append(document, outboxes.get(i));
+                    append(log, document, outboxes.get(i));
                 }
                 long expected = outboxes.stream().mapToLong(List::size).sum();
                 var loaded = new DocumentLoader(log).load(document, ReplicaId.random());
@@ -163,7 +139,7 @@ class OperationLogFailureTest {
             List<ClientOperation> edits = typist.editAtRandom(2);
             outbox.addAll(edits);
             try {
-                acknowledged = log.append(document, edits).progress().get(typist.replica.id());
+                acknowledged = append(log, document, edits).progress().get(typist.replica.id());
             } catch (RuntimeException databaseGone) {
                 assertFalse(outbox.isEmpty());
                 return acknowledged;

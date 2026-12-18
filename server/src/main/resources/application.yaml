@@ -1,0 +1,20 @@
+spring:
+  application:
+    name: collab-editor
+  datasource:
+    url: ${COLLAB_DB_URL:jdbc:postgresql://localhost:54329/collab}
+    username: ${COLLAB_DB_USER:collab}
+    password: ${COLLAB_DB_PASSWORD:collab}
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 5000
+      data-source-properties:
+        reWriteBatchedInserts: true
+        # A stalled writer holds its document's lock, so nothing may wait or sit idle for long.
+        options: -c lock_timeout=5s -c statement_timeout=10s -c idle_in_transaction_session_timeout=10s
+        socketTimeout: 15
+
+collab:
+  # At least 32 bytes. There is no default, so a deployment cannot run with a published secret.
+  token-secret: ${COLLAB_TOKEN_SECRET}
+  allowed-origins: ${COLLAB_ALLOWED_ORIGINS:http://localhost:5173}
