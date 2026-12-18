@@ -2,11 +2,28 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
-/** Not the usual ports, so that tests can run next to a development server. */
-const SERVER_PORT = 18_080;
-export const EDITOR_PORT = 15_173;
-export const SERVER_URL = `http://localhost:${SERVER_PORT}`;
-export const EDITOR_URL = `http://localhost:${EDITOR_PORT}`;
+/**
+ * Two server instances, each with its own copy of the editor in front, as behind a load balancer
+ * that sends different people to different instances. Not the usual ports, so that tests can run
+ * next to a development server.
+ */
+export const INSTANCES = [
+  { server: 'http://localhost:18080', editorPort: 15_173 },
+  { server: 'http://localhost:18081', editorPort: 15_174 },
+].map(({ server, editorPort }) => ({
+  server,
+  editorPort,
+  editor: `http://localhost:${editorPort}`,
+}));
+export const [SERVER_URL, SECOND_SERVER_URL] = INSTANCES.map((instance) => instance.server) as [
+  string,
+  string,
+];
+export const [EDITOR_URL, SECOND_EDITOR_URL] = INSTANCES.map((instance) => instance.editor) as [
+  string,
+  string,
+];
+const REDIS_URL = 'redis://localhost:63799';
 
 const JAR = fileURLToPath(
   new URL('../../server/target/server-0.1.0-SNAPSHOT.jar', import.meta.url),
@@ -15,13 +32,20 @@ const JAR = fileURLToPath(
 /** A real server process, which tests can kill and start again. */
 export class Backend {
   private process: ChildProcess | null = null;
+  private readonly url: string;
+
+  constructor(url = SERVER_URL) {
+    this.url = url;
+  }
 
   async start(): Promise<void> {
-    const child = spawn('java', ['-jar', JAR, `--server.port=${SERVER_PORT}`], {
+    const port = new URL(this.url).port;
+    const child = spawn('java', ['-jar', JAR, `--server.port=${port}`], {
       env: {
         ...process.env,
         COLLAB_TOKEN_SECRET: 'only-for-tests-and-at-least-32-bytes-long',
-        COLLAB_ALLOWED_ORIGINS: EDITOR_URL,
+        COLLAB_ALLOWED_ORIGINS: INSTANCES.map((instance) => instance.editor).join(','),
+        COLLAB_REDIS_URL: REDIS_URL,
       },
       stdio: ['ignore', 'ignore', 'inherit'],
     });
@@ -36,7 +60,7 @@ export class Backend {
   }
 
   private async answers(): Promise<boolean> {
-    return fetch(SERVER_URL).then(
+    return fetch(this.url).then(
       () => true,
       () => false,
     );
@@ -53,7 +77,7 @@ export class Backend {
   }
 
   async createDocument(title = 'Test'): Promise<string> {
-    const response = await fetch(`${SERVER_URL}/api/documents`, {
+    const response = await fetch(`${this.url}/api/documents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title }),
@@ -62,7 +86,7 @@ export class Backend {
   }
 
   async invite(token: string): Promise<string> {
-    const response = await fetch(`${SERVER_URL}/api/documents/${token.split('.')[0]}/tokens`, {
+    const response = await fetch(`${this.url}/api/documents/${token.split('.')[0]}/tokens`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     });

@@ -102,4 +102,17 @@ public final class TestDatabase {
             }
         };
     }
+
+    /** While {@code armed}, no connection can be opened, as if the database were down. */
+    public static DataSource failingReads(DataSource target, BooleanSupplier armed) {
+        return new DelegatingDataSource(target) {
+            @Override
+            public Connection getConnection() throws SQLException {
+                if (armed.getAsBoolean()) {
+                    throw new SQLException("database unreachable", "08001");
+                }
+                return super.getConnection();
+            }
+        };
+    }
 }

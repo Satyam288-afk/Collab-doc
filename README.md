@@ -13,7 +13,8 @@ A real-time collaborative text editor built on a custom RGA CRDT. Work in progre
 | M4 PostgreSQL operation log | Done |
 | M5 WebSocket server, one instance | Done |
 | M6 Browser editor | Done |
-| M7 onwards | Not started |
+| M7 Several server instances, Redis | Done |
+| M8 onwards | Not started |
 
 The design, proofs, roadmap and open decisions are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -45,6 +46,10 @@ npm --prefix client run dev
 
 Open <http://localhost:5173>, create a document, and open its share link in another browser. Stop the
 server while you type to see offline editing.
+
+To try two instances, start a second server with `--server.port=8081` and `COLLAB_REDIS_URL=redis://localhost:63799` (set it for the first one too), and a second editor with
+`COLLAB_SERVER=http://localhost:8081 npx --prefix client vite --port 5174`. Redis is optional: without it,
+instances still see each other's edits within a second, by polling the database.
 
 Other clients can follow [docs/PROTOCOL.md](docs/PROTOCOL.md).
 

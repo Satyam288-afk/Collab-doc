@@ -3,14 +3,19 @@ package collab.server.web;
 import collab.server.CollabProperties;
 import collab.server.auth.AccessTokens;
 import collab.server.log.OperationLog;
+import collab.server.redis.RedisFanout;
 import collab.server.session.DocumentSessions;
+import collab.server.session.Fanout;
 import java.time.Clock;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -21,6 +26,8 @@ import org.springframework.web.socket.server.standard.ServletServerContainerFact
 @Configuration
 @EnableWebSocket
 class WebSocketConfiguration {
+
+    private static final Logger LOG = LoggerFactory.getLogger(WebSocketConfiguration.class);
 
     /** Tomcat reserves this much for every connection, so larger pastes are split by the client. */
     private static final int MAX_MESSAGE_CHARS = 64 * 1024;
@@ -68,9 +75,40 @@ class WebSocketConfiguration {
         };
     }
 
+    /** Separate, because polling waits for the database and must not delay {@link #timer}. */
     @Bean
-    DocumentSessions documentSessions(OperationLog log, ExecutorService sessionPool) {
-        return new DocumentSessions(log, sessionPool);
+    ScheduledExecutorService fanoutTimer() {
+        return Executors.newSingleThreadScheduledExecutor(named("fanout-"));
+    }
+
+    @Bean
+    Fanout fanout(CollabProperties properties, ScheduledExecutorService fanoutTimer) {
+        return properties.redisUrl().isBlank()
+                ? Fanout.NONE
+                : new RedisFanout(properties.redisUrl(), fanoutTimer);
+    }
+
+    @Bean
+    DocumentSessions documentSessions(
+            OperationLog log,
+            Fanout fanout,
+            ExecutorService sessionPool,
+            ScheduledExecutorService fanoutTimer,
+            CollabProperties properties) {
+        DocumentSessions sessions = new DocumentSessions(log, fanout, sessionPool);
+        if (fanout instanceof RedisFanout redis) {
+            redis.start(sessions::heard);
+        }
+        long interval = properties.headPollInterval().toMillis();
+        fanoutTimer.scheduleWithFixedDelay(() -> {
+            try {
+                sessions.pollHeads();
+            } catch (RuntimeException e) {
+                // A scheduled task that throws is never run again.
+                LOG.warn("Could not compare open documents with the log", e);
+            }
+        }, interval, interval, TimeUnit.MILLISECONDS);
+        return sessions;
     }
 
     @Bean

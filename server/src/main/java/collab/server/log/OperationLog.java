@@ -3,9 +3,11 @@ package collab.server.log;
 import collab.crdt.OperationCodec;
 import collab.crdt.OperationFormatException;
 import collab.crdt.ReplicaId;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -177,6 +179,20 @@ public final class OperationLog {
                 .stream()
                 .findFirst()
                 .orElseThrow(() -> new DocumentNotFoundException(documentId));
+    }
+
+    /** The current {@link #headSeq} of each document that exists. */
+    public Map<UUID, Long> heads(Collection<UUID> documentIds) {
+        Map<UUID, Long> heads = new HashMap<>();
+        jdbc.query(connection -> {
+            PreparedStatement statement = connection.prepareStatement(
+                    "SELECT id, head_seq FROM documents WHERE id = ANY (?)");
+            statement.setArray(1, connection.createArrayOf("uuid", documentIds.toArray()));
+            return statement;
+        }, row -> {
+            heads.put(row.getObject("id", UUID.class), row.getLong("head_seq"));
+        });
+        return heads;
     }
 
     public String title(UUID documentId) {
