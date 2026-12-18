@@ -18,3 +18,5 @@ collab:
   # At least 32 bytes. There is no default, so a deployment cannot run with a published secret.
   token-secret: ${COLLAB_TOKEN_SECRET}
   allowed-origins: ${COLLAB_ALLOWED_ORIGINS:http://localhost:5173}
+  # Optional. Without Redis, other instances' edits appear within head-poll-interval.
+  redis-url: ${COLLAB_REDIS_URL:}

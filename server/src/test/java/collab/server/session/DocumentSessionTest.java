@@ -92,7 +92,7 @@ class DocumentSessionTest {
     }
 
     private DocumentSessions instance(OperationLog using) {
-        return new DocumentSessions(using, Runnable::run);
+        return new DocumentSessions(using, Fanout.NONE, Runnable::run);
     }
 
     private FakeClient join(DocumentSessions sessions, long cursor) {
@@ -160,12 +160,103 @@ class DocumentSessionTest {
         assertEquals(List.of("ready 0", "ops 1-1", "ops 2-2"), here.events);
     }
 
+    /** What one instance published, for the test to deliver to another, or not. */
+    private record Published(long to, String message) {
+    }
+
+    private DocumentSessions publishingInstance(List<Published> published) {
+        return new DocumentSessions(log, (documentId, to, message) -> {
+            assertEquals(document, documentId);
+            published.add(new Published(to, message));
+        }, Runnable::run);
+    }
+
+    private static void deliver(DocumentSessions to, UUID documentId, Published published) {
+        to.heard(documentId, published.to(), published.message());
+    }
+
+    @Test
+    void publishedOperationsReachAnotherInstanceInOrderAndOnce() {
+        List<Published> published = new ArrayList<>();
+        DocumentSessions writing = publishingInstance(published);
+        DocumentSessions reading = instance(log);
+        FakeClient writer = join(writing, 0);
+        FakeClient reader = join(reading, 0);
+        writing.submit(writer, document, type("a"));
+        writing.submit(writer, document, type("b"));
+        assertEquals(List.of(new Published(1, published.get(0).message()),
+                new Published(2, published.get(1).message())), published);
+
+        published.forEach(message -> deliver(reading, document, message));
+        published.forEach(message -> deliver(reading, document, message));
+        assertEquals(List.of("ready 0", "ops 1-1", "ops 2-2"), reader.events);
+    }
+
+    @Test
+    void gapsAndMessagesWithoutOperationsAreFilledFromTheLog() {
+        List<Published> published = new ArrayList<>();
+        DocumentSessions writing = publishingInstance(published);
+        DocumentSessions reading = instance(log);
+        FakeClient writer = join(writing, 0);
+        FakeClient reader = join(reading, 0);
+        for (String text : List.of("a", "b", "c")) {
+            writing.submit(writer, document, type(text));
+        }
+        // A gap means the log is ahead, so everything up to its head is read at once.
+        deliver(reading, document, published.get(1));
+        assertEquals(List.of("ready 0", "ops 1-3"), reader.events);
+        deliver(reading, document, published.get(0));
+        reading.heard(document, 3, null);
+        assertEquals(List.of("ready 0", "ops 1-3"), reader.events);
+
+        writing.submit(writer, document, type("d"));
+        reading.heard(document, 4, null);
+        assertEquals(List.of("ready 0", "ops 1-3", "ops 4-4"), reader.events);
+    }
+
+    @Test
+    void pollingFindsWhatTheLastLostMessageAnnounced() {
+        DocumentSessions writing = instance(log);
+        DocumentSessions reading = instance(log);
+        FakeClient reader = join(reading, 0);
+        writing.submit(join(writing, 0), document, type("a"));
+        reading.pollHeads();
+        reading.pollHeads();
+        assertEquals(List.of("ready 0", "ops 1-1"), reader.events);
+        instance(log).pollHeads();
+        reading.heard(UUID.randomUUID(), 5, null);
+    }
+
+    @Test
+    void largePagesAreAnnouncedWithoutTheirOperations() {
+        List<Published> published = new ArrayList<>();
+        DocumentSessions writing = publishingInstance(published);
+        DocumentSessions reading = instance(log);
+        FakeClient reader = join(reading, 0);
+        writing.submit(join(writing, 0), document, type("x".repeat(DocumentSession.MAX_PUBLISHED_CHARS)));
+        assertEquals(List.of(new Published(1, null)), published);
+        deliver(reading, document, published.get(0));
+        assertEquals(List.of("ready 0", "ops 1-1"), reader.events);
+    }
+
+    @Test
+    void readFailureWhileCatchingUpDisconnectsEveryone() {
+        AtomicBoolean failing = new AtomicBoolean();
+        DocumentSessions reading = instance(new OperationLog(TestDatabase.failingReads(pool, failing::get)));
+        FakeClient reader = join(reading, 0);
+        instance(log).submit(join(instance(log), 0), document, type("a"));
+        failing.set(true);
+        reading.heard(document, 1, null);
+        assertEquals(List.of("ready 0", "TRY_AGAIN"), reader.events);
+        assertEquals(0, reading.openCount());
+    }
+
     @Test
     void closedSessionSendsNewcomersElsewhere() {
         AtomicBoolean closed = new AtomicBoolean();
         AtomicBoolean redirected = new AtomicBoolean();
         DocumentSession session =
-                new DocumentSession(document, log, Runnable::run, () -> closed.set(true));
+                new DocumentSession(document, log, Fanout.NONE, Runnable::run, () -> closed.set(true));
         FakeClient first = new FakeClient();
         session.join(first, 0, () -> { });
         session.leave(first);

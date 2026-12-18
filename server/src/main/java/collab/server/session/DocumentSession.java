@@ -11,8 +11,10 @@ import collab.server.log.OperationLog.Submitted;
 import collab.server.protocol.MessageCodec;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
@@ -30,6 +32,9 @@ import org.slf4j.LoggerFactory;
  * <p>While a transaction runs, new submissions queue up and then share the next one. Batches
  * therefore grow exactly when the database is the bottleneck.
  *
+ * <p>Other instances write to the same log. What they stored is learnt from {@link #heard}, and in
+ * any case before this session writes, since its replica must judge new operations against it.
+ *
  * <p>After any unexpected error the session does not try to repair itself. It disconnects everyone
  * and is thrown away. Clients reconnect, the state is rebuilt from the log, and resending is safe.
  */
@@ -39,12 +44,15 @@ final class DocumentSession {
     private static final int MAX_BATCH = 1_000;
     private static final int MAX_QUEUED = 20_000;
     static final int PAGE_SIZE = 500;
+    /** Larger pages are announced without their operations, which receivers then read. */
+    static final int MAX_PUBLISHED_CHARS = 128 * 1024;
 
     private record Submission(ClientConnection client, List<ClientOperation> operations) {
     }
 
     private final UUID documentId;
     private final OperationLog log;
+    private final Fanout fanout;
     private final Runnable onClosed;
     private final SerialExecutor mailbox;
     private final Queue<Submission> submissions = new ConcurrentLinkedQueue<>();
@@ -57,9 +65,11 @@ final class DocumentSession {
     private int epoch;
     private boolean closed;
 
-    DocumentSession(UUID documentId, OperationLog log, Executor pool, Runnable onClosed) {
+    DocumentSession(
+            UUID documentId, OperationLog log, Fanout fanout, Executor pool, Runnable onClosed) {
         this.documentId = documentId;
         this.log = log;
+        this.fanout = fanout;
         this.onClosed = onClosed;
         this.mailbox = new SerialExecutor(pool);
     }
@@ -108,6 +118,31 @@ final class DocumentSession {
         mailbox.execute(this::storeWaiting);
     }
 
+    /**
+     * Some instance, possibly this one, stored operations up to {@code to}. Repeats, old news and
+     * messages in the wrong order are all harmless: anything not next in line is read from the log,
+     * which already holds it, because it is published only after the commit.
+     *
+     * @param message as given to {@link Fanout#publish}
+     */
+    void heard(long to, String message) {
+        mailbox.execute(() -> {
+            if (closed || replica == null || to <= seq) {
+                return;
+            }
+            guarded(null, () -> {
+                List<LoggedOperation> page = message == null ? List.of() : MessageCodec.readLogged(message);
+                if (!page.isEmpty() && page.get(0).serverSeq() == seq + 1) {
+                    page.forEach(logged -> replica.receive(logged.operation().operation()));
+                    seq = page.get(page.size() - 1).serverSeq();
+                    clients.forEach(client -> client.send(message));
+                } else {
+                    deliver(catchUp());
+                }
+            });
+        });
+    }
+
     private void load() {
         if (replica == null) {
             epoch = log.epoch(documentId);
@@ -141,7 +176,7 @@ final class DocumentSession {
                 seq = result.appended().get(result.appended().size() - 1).serverSeq();
             }
             deliver(missed);
-            deliver(result.appended());
+            publish(deliver(result.appended()));
             batch.forEach(submission -> answer(submission, result));
         });
     }
@@ -185,13 +220,26 @@ final class DocumentSession {
         return missed;
     }
 
-    /** The author receives its own operations too: that is how it learns that they are stored. */
-    private void deliver(List<LoggedOperation> operations) {
+    /**
+     * The author receives its own operations too: that is how it learns that they are stored.
+     *
+     * @return the messages sent, with the last sequence number in each
+     */
+    private Map<Long, String> deliver(List<LoggedOperation> operations) {
+        Map<Long, String> messages = new LinkedHashMap<>();
         for (int from = 0; from < operations.size(); from += PAGE_SIZE) {
-            String message = MessageCodec.operations(
-                    operations.subList(from, Math.min(from + PAGE_SIZE, operations.size())));
+            List<LoggedOperation> page =
+                    operations.subList(from, Math.min(from + PAGE_SIZE, operations.size()));
+            String message = MessageCodec.operations(page);
             clients.forEach(client -> client.send(message));
+            messages.put(page.get(page.size() - 1).serverSeq(), message);
         }
+        return messages;
+    }
+
+    private void publish(Map<Long, String> messages) {
+        messages.forEach((to, message) -> fanout.publish(
+                documentId, to, message.length() > MAX_PUBLISHED_CHARS ? null : message));
     }
 
     private void sendSince(long cursor, ClientConnection client) {
@@ -227,13 +275,18 @@ final class DocumentSession {
         }
     }
 
-    /** @param client to be disconnected on failure as well, since it may not have joined yet */
+    /**
+     * @param client to be disconnected on failure as well, since it may not have joined yet; null
+     *     if there is no such client
+     */
     private void guarded(ClientConnection client, Runnable task) {
         try {
             task.run();
         } catch (RuntimeException | Error e) {
             LOG.warn("Closing the session of document {}; clients will reconnect", documentId, e);
-            clients.add(client);
+            if (client != null) {
+                clients.add(client);
+            }
             clients.forEach(each -> each.close(CloseReason.TRY_AGAIN, "storage problem"));
             clients.clear();
             close();

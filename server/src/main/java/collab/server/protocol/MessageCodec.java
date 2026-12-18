@@ -128,6 +128,18 @@ public final class MessageCodec {
         }
     }
 
+    /** Reads a message written by {@link #operations}. */
+    public static List<LoggedOperation> readLogged(String text) {
+        JsonNode message = JSON.readTree(text);
+        long from = number(message.get("from"));
+        List<ClientOperation> operations = readOperations(message);
+        List<LoggedOperation> logged = new ArrayList<>(operations.size());
+        for (int i = 0; i < operations.size(); i++) {
+            logged.add(new LoggedOperation(from + i, operations.get(i)));
+        }
+        return logged;
+    }
+
     /** {@code operations} must be consecutive and not empty. */
     public static String operations(List<LoggedOperation> operations) {
         ObjectNode message = JSON.createObjectNode()

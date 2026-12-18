@@ -1,6 +1,6 @@
 # Collaborative text editor: architectural analysis
 
-Status, 2026-12-17: M0 to M6 are implemented (`crdt-core`, `conformance`, a single-instance `server`, and the browser `client`). Everything else is a proposal.
+Status, 2026-12-18: M0 to M7 are implemented (`crdt-core`, `conformance`, the `server` on one or more instances, and the browser `client`). Everything else is a proposal.
 
 Claims in this document carry one of four labels where the difference matters:
 
@@ -368,24 +368,32 @@ The price is one writer at a time per document. That is acceptable because batch
 
 ### 4.4 Redis fan-out
 
-Redis documents Pub/Sub as at-most-once: a message missed by a subscriber is gone [5]. So treat it as a latency optimisation and never as a data path that must work.
+Redis documents Pub/Sub as at-most-once: a message missed by a subscriber is gone [5]. So it is a latency optimisation and never a data path that must work. Implemented in M7 (`RedisFanout`); Redis is optional.
 
-After commit, the instance publishes `{docId, from, to, ops}`; for large batches, only the range. Every instance, including the sender, uses one routine:
+After each commit, the instance publishes `"<document> <to>\n<message>"`, where the message is exactly the `ops` text it has just sent its own clients. Pages over 128 KB are announced without their operations. Every instance, the sender included, handles a message the same way:
 
 ```
-on range [from, to]:
-  to   <= lastApplied       → duplicate, ignore
-  from == lastApplied + 1   → apply and forward to local clients
-  otherwise                 → gap: wait briefly, then read the missing rows from PostgreSQL
+to <= seq                                → old news or a repeat: ignore
+the message starts at seq + 1, ends at to → apply it and forward the text unchanged
+otherwise (a gap, or no operations)       → read the log up to its head and deliver that
 ```
 
-Gap detection alone misses one case: if the **last** message is lost, nothing follows to reveal it. Three mechanisms cover that:
+There is no need to wait for a missing message before reading the log. Publishing happens after the commit, so anything a message refers to is already stored.
 
-1. Every 1 to 2 seconds, each instance reads `head_seq` for all its active documents in one query.
-2. After a Redis reconnection, it does the same immediately.
-3. Opening a document subscribes **first** and reads the log **second**. The reverse order leaves a window in which an operation is missed by both.
+A gap only shows up when a later message arrives, so the **last** lost message would go unnoticed. Each instance therefore also reads `head_seq` of all its open documents once a second, in one query, and treats any advance like a message without operations.
 
-With Redis fully down, users on one instance are unaffected and users on different instances see updates at the polling interval. That is a degraded mode, not an outage. Redis Streams would add durability we already have in PostgreSQL.
+**One channel for all documents.** The first draft subscribed per document and had to subscribe before reading the log, or an operation could slip between the two. With one channel an instance is always subscribed, so that race cannot happen. The cost is that every instance receives every document's operations, so the incoming traffic grows with the number of instances times the total edit rate. That is fine for a few instances. Per-document channels (or Redis 7's sharded Pub/Sub) are the first change to make at scale.
+
+**Redis unavailable.** Publishing never waits: while disconnected, commands fail immediately instead of queuing without limit, and each lasts at most 2 seconds. The server starts without Redis and keeps trying to connect in the background, and the client library reconnects and resubscribes by itself. Meanwhile, users on one instance are unaffected and users on different instances see each other's edits within the polling interval. That is a degraded mode, not an outage. Redis Streams would add durability we already have in PostgreSQL.
+
+Measured, two instances on one machine through loopback (100 sequential edits, polling turned off), the time for an edit to reach a client on the other instance:
+
+| Run | p50 | p95 | Max |
+|---|---|---|---|
+| Alone | 6.4 ms | 11.7 ms | 21.2 ms |
+| While another build ran | 7.6 ms | 13.8 ms | 86.6 ms |
+
+This shows the path works. It is not evidence for real networks, where the 100 ms target still has to be measured (M9).
 
 ### 4.5 Instance delivery order
 
@@ -395,8 +403,8 @@ Instances forward operations to clients in contiguous `server_seq` order. The CR
 
 | Failure | Detection | Recovery | User sees |
 |---|---|---|---|
-| Redis message lost | Sequence gap or poll | Read PostgreSQL | Up to about 2 s delay |
-| Redis down | Client library error | Polling | Slower cross-instance sync |
+| Redis message lost | Sequence gap or poll | Read PostgreSQL | Up to 1 s delay |
+| Redis down | Client library error | Polling | Cross-instance edits up to 1 s late |
 | PostgreSQL down | Failed transaction | No acks; bounded queue, then close sockets | "Not saved", typing continues |
 | Instance crash | Socket closes | Reconnect to any instance | Brief reconnect |
 | PostgreSQL failover loses acknowledged commits | A log epoch, stored with the document and sent in `hello`, no longer matches | Resync from the server; lost operations are **not** recovered automatically | Possible loss of recent edits |
@@ -660,6 +668,15 @@ The server tests in M5 use scripted clients that follow PROTOCOL.md and record a
 **A bug the Java tests missed.** Every test passed while any message with a non-ASCII character froze its connection, with no error anywhere. The cause was an optimisation of ours: a 1-byte buffer for binary messages, which Tomcat also uses to decode text. The scripted clients only typed `ab`. A 10-line JavaScript client following the README found it. Two lessons: test data must include every kind of text a user can type, and at least one check must go through a client that shares no code with the server.
 
 Two limits of these tests. Killing the process does not simulate a power failure, because the operating system keeps its cache. And Testcontainers starts PostgreSQL with `fsync=off` unless told otherwise; we turn it on, or any durability or latency result would be meaningless.
+
+M7 added two instances on one log with a real Redis. With polling turned off, a client that never writes still receives everything from the other instance, which proves the Redis path. Pausing the Redis container, which leaves connections open but silent like a network partition, shows polling taking over and Redis resuming afterwards. An instance also starts while Redis is unreachable and connects later. The browser tests run two instances too, with 20 writers reconnecting to either one at random while one crashes. I injected 11 bugs into the fan-out code, one at a time. Seven were caught at first, and the four survivors were instructive:
+
+- **A check that could never fail**: whether a message ends where its header says. Both come from the same page, so the check was removed.
+- **Republishing operations learnt from another instance**: harmless, since receivers drop repeats. It only wastes traffic.
+- **No retry when Redis refuses the first connection**: a paused container accepts connections and stays silent, so the test never saw a refusal. A small proxy that refuses and cuts connections now covers this.
+- **An empty message read as operations**: the session failed, clients reconnected, and everything still converged. Recovery hid the bug. The adapter is now tested on its own, and the two-instance test fails if any client is ever disconnected.
+
+With these tests all are caught, except the harmless one. The lesson repeats M5's: a system built to recover can pass convergence tests while it is failing, so tests must also check that recovery was not needed.
 
 The full plan:
 

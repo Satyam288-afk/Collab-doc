@@ -14,11 +14,13 @@ import java.util.concurrent.Executor;
 public final class DocumentSessions {
 
     private final OperationLog log;
+    private final Fanout fanout;
     private final Executor pool;
     private final ConcurrentMap<UUID, DocumentSession> sessions = new ConcurrentHashMap<>();
 
-    public DocumentSessions(OperationLog log, Executor pool) {
+    public DocumentSessions(OperationLog log, Fanout fanout, Executor pool) {
         this.log = log;
+        this.fanout = fanout;
         this.pool = pool;
     }
 
@@ -50,7 +52,8 @@ public final class DocumentSessions {
     }
 
     private DocumentSession open(UUID documentId) {
-        return new DocumentSession(documentId, log, pool, () -> sessions.remove(documentId));
+        return new DocumentSession(
+                documentId, log, fanout, pool, () -> sessions.remove(documentId));
     }
 
     public void submit(ClientConnection client, UUID documentId, List<ClientOperation> operations) {
@@ -67,6 +70,24 @@ public final class DocumentSessions {
         DocumentSession session = sessions.get(documentId);
         if (session != null) {
             session.leave(client);
+        }
+    }
+
+    /** Passes on what {@link Fanout#publish} sent, if the document is open here. */
+    public void heard(UUID documentId, long to, String message) {
+        DocumentSession session = sessions.get(documentId);
+        if (session != null) {
+            session.heard(to, message);
+        }
+    }
+
+    /**
+     * Compares every open document with the log. A lost fan-out message is otherwise noticed only
+     * when the next one arrives, and nothing may follow the last.
+     */
+    public void pollHeads() {
+        if (!sessions.isEmpty()) {
+            log.heads(sessions.keySet()).forEach((documentId, head) -> heard(documentId, head, null));
         }
     }
 

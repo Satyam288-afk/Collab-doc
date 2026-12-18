@@ -140,10 +140,7 @@ class CollaborationTest {
         Backend.assertConverged(pool, document, clients);
     }
 
-    /**
-     * Nothing tells an instance about the other's edits yet, so each learns of them only when it
-     * writes or when a client joins. Storing must still be correct in between.
-     */
+    /** Without Redis, each instance learns of the other's edits by polling the database. */
     @Test
     void twoInstancesShareOneLog() throws Exception {
         try (ConfigurableApplicationContext second = Backend.start(TestDatabase.shared())) {
@@ -157,9 +154,6 @@ class CollaborationTest {
                 clients.forEach(ScriptedClient::editAtRandom);
                 TimeUnit.MILLISECONDS.sleep(2);
             }
-            Backend.await("every edit is stored",
-                    () -> clients.stream().allMatch(client -> client.waiting() == 0));
-            clients.forEach(ScriptedClient::dropConnection);
             Backend.assertConverged(pool, document, clients);
             clients.forEach(ScriptedClient::stop);
         }

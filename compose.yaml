@@ -1,4 +1,4 @@
-# The database for local development. Port 54329 avoids any PostgreSQL already installed.
+# PostgreSQL and Redis for local development, on ports that avoid any already installed.
 services:
   postgres:
     image: postgres:18.7-alpine
@@ -12,6 +12,16 @@ services:
       - postgres-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U collab"]
+      interval: 2s
+      retries: 30
+
+  # Holds nothing that matters: losing it only slows down updates between instances.
+  redis:
+    image: redis:8.8-alpine
+    ports:
+      - "127.0.0.1:63799:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 2s
       retries: 30
 

@@ -3,12 +3,13 @@ import { SyncClient, type Socket } from '../src/sync/client.ts';
 import { randomOffset } from '../test/editing.ts';
 import { MemoryOutbox } from '../test/fakeServer.ts';
 import { Random, randomSeed } from '../test/random.ts';
-import { Backend, SERVER_URL } from './backend.ts';
+import { Backend, SECOND_EDITOR_URL, SECOND_SERVER_URL, SERVER_URL } from './backend.ts';
 
 const backend = new Backend();
+const secondBackend = new Backend(SECOND_SERVER_URL);
 
-test.beforeAll(() => backend.start());
-test.afterAll(() => backend.kill());
+test.beforeAll(() => Promise.all([backend.start(), secondBackend.start()]));
+test.afterAll(() => Promise.all([backend.kill(), secondBackend.kill()]));
 
 const editorOf = (page: Page) => page.getByRole('textbox', { name: 'Document text' });
 const statusOf = (page: Page) => page.locator('header .status');
@@ -23,14 +24,18 @@ function textOf(page: Page): Promise<string> {
   });
 }
 
-/** Each user has a separate browser profile, so nothing is shared except through the server. */
-async function openAs(browser: Browser, token: string): Promise<Page> {
+/**
+ * Each user has a separate browser profile, so nothing is shared except through the server.
+ *
+ * @param editor where the editor is served; each address talks to a different server instance
+ */
+async function openAs(browser: Browser, token: string, editor?: string): Promise<Page> {
   const context = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] });
   const page = await context.newPage();
   page.on('pageerror', (error) => {
     throw error;
   });
-  await page.goto(`/#${token}`);
+  await page.goto(editor ? `${editor}/#${token}` : `/#${token}`);
   await expect(statusOf(page)).toHaveText('Saved');
   return page;
 }
@@ -79,6 +84,23 @@ test('two people create, share and write a document at the same time', async ({ 
 
   await page.reload();
   expect(await expectSame(page, other)).toBe(text);
+});
+
+test('people on different server instances see each other type at once', async ({ browser }) => {
+  const token = await backend.createDocument();
+  const a = await openAs(browser, token);
+  const b = await openAs(browser, await backend.invite(token), SECOND_EDITOR_URL);
+  await editorOf(a).pressSequentially('Typed on one instance. ');
+  await expect.poll(() => textOf(b), { timeout: 2_000 }).toBe('Typed on one instance. ');
+  await editorOf(b).click();
+  await b.keyboard.press('ControlOrMeta+End');
+  await b.keyboard.type('Read on the other.');
+  expect(await expectSame(a, b)).toBe('Typed on one instance. Read on the other.');
+
+  await secondBackend.kill();
+  await a.keyboard.type(' Then one instance crashed.');
+  await secondBackend.start();
+  expect(await expectSame(a, b)).toContain('Then one instance crashed.');
 });
 
 test('the cursor stays with its text while someone else writes before it', async ({ browser }) => {
@@ -180,7 +202,7 @@ test('an invalid link is explained', async ({ page }) => {
   await expect(editorOf(page)).toHaveAttribute('contenteditable', 'false');
 });
 
-test('20 writers with unreliable connections and a server crash converge', async ({ browser }) => {
+test('20 writers on two instances, with lost connections and a crash, converge', async ({ browser }) => {
   test.setTimeout(120_000);
   const seed = randomSeed();
   const random = new Random(seed);
@@ -194,7 +216,9 @@ test('20 writers with unreliable connections and a server crash converge', async
         token: await backend.invite(token),
         outbox: new MemoryOutbox(),
         listener: { onLoad() {}, onRemoteChanges() {}, onStatus() {} },
-        connect: () => (socket = new WebSocket(`${SERVER_URL}/ws`)) as Socket,
+        // Like a load balancer that may send each reconnection to either instance.
+        connect: () =>
+          (socket = new WebSocket(`${random.pick([SERVER_URL, SECOND_SERVER_URL])}/ws`)) as Socket,
       });
       await client.start();
       return { client, drop: () => socket.close() };
