@@ -65,15 +65,20 @@ function continues(run: Run, element: Element): boolean {
   );
 }
 
-/** Restores the state under `id`, which must be a fresh ID if the replica will write. */
-export function decodeSnapshot(bytes: Uint8Array, id: ReplicaId): Replica {
+/**
+ * Restores the state under `id`, which must be a fresh ID if the replica will write.
+ *
+ * @param maxPending as for `new Replica`
+ */
+export function decodeSnapshot(bytes: Uint8Array, id: ReplicaId, maxPending?: number): Replica {
   const end = bytes.length - CRC_BYTES;
   check(end >= HEADER.length, 'too short');
   check(HEADER.every((byte, i) => bytes[i] === byte), 'not a version 1 snapshot');
   const stored = new DataView(bytes.buffer, bytes.byteOffset).getUint32(end);
   check(stored === crc32(bytes.subarray(0, end)), 'checksum mismatch');
   try {
-    return Replica.restore(id, readElements(new Reader(bytes.subarray(0, end), HEADER.length)));
+    const elements = readElements(new Reader(bytes.subarray(0, end), HEADER.length));
+    return Replica.restore(id, elements, maxPending);
   } catch (error) {
     if (error instanceof RangeError || error instanceof TypeError) {
       throw new SnapshotFormatError(error.message, { cause: error });

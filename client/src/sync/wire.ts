@@ -16,6 +16,8 @@ export interface ClientOperation {
 export type ServerMessage =
   | { readonly type: 'ops'; readonly from: number; readonly operations: ClientOperation[] }
   | { readonly type: 'ready'; readonly seq: number; readonly epoch: number }
+  /** The first `seq` operations of the log, in the format of `encodeSnapshot`. */
+  | { readonly type: 'snapshot'; readonly seq: number; readonly state: Uint8Array }
   | { readonly type: 'progress'; readonly replica: ReplicaId; readonly clientSeq: number }
   | { readonly type: 'pong' };
 
@@ -119,6 +121,8 @@ export function decodeServerMessage(text: string): ServerMessage {
     }
     case 'ready':
       return { type: 'ready', seq: whole(message.seq), epoch: whole(message.epoch) };
+    case 'snapshot':
+      return { type: 'snapshot', seq: whole(message.seq), state: fromBase64(message.data) };
     case 'progress':
       return {
         type: 'progress',
@@ -149,6 +153,13 @@ export function decodeOperation(
         };
   checkOperation(operation);
   return operation;
+}
+
+function fromBase64(text: unknown): Uint8Array {
+  if (typeof text !== 'string') {
+    throw new Error('snapshot data must be a string');
+  }
+  return Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
 }
 
 function whole(value: unknown): number {

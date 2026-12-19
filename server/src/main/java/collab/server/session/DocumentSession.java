@@ -5,6 +5,7 @@ import collab.crdt.ReplicaId;
 import collab.server.log.AppendResult;
 import collab.server.log.ClientOperation;
 import collab.server.log.DocumentLoader;
+import collab.server.log.LogTruncatedException;
 import collab.server.log.LoggedOperation;
 import collab.server.log.OperationLog;
 import collab.server.log.OperationLog.Submitted;
@@ -91,9 +92,14 @@ final class DocumentSession {
                 deliver(catchUp());
                 // A client that left while joining has already been through leave().
                 if (client.isOpen()) {
-                    sendSince(cursor, client);
-                    client.send(MessageCodec.ready(seq, epoch));
-                    clients.add(client);
+                    try {
+                        sendSince(cursor, client);
+                        client.send(MessageCodec.ready(seq, epoch));
+                        clients.add(client);
+                    } catch (LogTruncatedException e) {
+                        // Compacted while it joined. Its next attempt starts from the snapshot.
+                        client.close(CloseReason.TRY_AGAIN, "the document was compacted");
+                    }
                 }
                 closeIfEmpty();
             });

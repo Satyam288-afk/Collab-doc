@@ -5,9 +5,12 @@ import collab.crdt.Insert;
 import collab.crdt.Operation;
 import collab.crdt.Replica;
 import collab.crdt.ReplicaId;
+import collab.crdt.SnapshotCodec;
+import collab.crdt.SnapshotFormatException;
 import collab.server.log.ClientOperation;
 import collab.server.protocol.MessageCodec;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
@@ -31,7 +34,7 @@ final class ScriptedClient {
     private final IntSupplier port;
     private final String token;
     private final Random random;
-    private final Replica replica = new Replica(ReplicaId.random());
+    private Replica replica = new Replica(ReplicaId.random());
     private final List<ClientOperation> outbox = new ArrayList<>();
     private final List<String> violations = new ArrayList<>();
     private final List<Integer> closeCodes = new ArrayList<>();
@@ -103,10 +106,28 @@ final class ScriptedClient {
                 ready = true;
                 send(outbox);
             }
+            case "snapshot" -> onSnapshot(message);
             case "progress" -> confirm(
                     ReplicaId.parse(message.get("replica").asString()), message.get("clientSeq").asLong());
             default -> violations.add("unexpected " + text);
         }
+    }
+
+    /** Replaces the state, then applies again what the server has not confirmed. */
+    private void onSnapshot(JsonNode message) {
+        long seq = message.get("seq").asLong();
+        if (seq <= cursor) {
+            violations.add("snapshot at " + seq + " but cursor is " + cursor);
+        }
+        try {
+            replica = SnapshotCodec.decode(
+                    Base64.getDecoder().decode(message.get("data").asString()), replica.id());
+        } catch (SnapshotFormatException e) {
+            violations.add("unreadable snapshot: " + e.getMessage());
+            return;
+        }
+        outbox.forEach(waiting -> replica.receive(waiting.operation()));
+        cursor = seq;
     }
 
     private void onOperations(JsonNode message) {

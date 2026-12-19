@@ -88,6 +88,11 @@ public final class RedisFanout implements Fanout, AutoCloseable {
         }
     }
 
+    /** Whether this instance both publishes and is subscribed. Until then, messages can be missed. */
+    public boolean isConnected() {
+        return publisher != null && subscriber != null;
+    }
+
     private static void receive(String message, Receiver receiver) {
         try {
             int lineEnd = message.indexOf('\n');

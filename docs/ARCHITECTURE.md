@@ -1,6 +1,6 @@
 # Collaborative text editor: architectural analysis
 
-Status, 2026-12-18: M0 to M7 are implemented (`crdt-core`, `conformance`, the `server` on one or more instances, and the browser `client`). Everything else is a proposal.
+Status, 2026-12-19: M0 to M8 are implemented (`crdt-core`, `conformance`, the `server` on one or more instances with log compaction, and the browser `client`). Everything else is a proposal.
 
 Claims in this document carry one of four labels where the difference matters:
 
@@ -327,11 +327,11 @@ operations       (doc_id, server_seq, replica_id, client_seq, payload, created_a
                   UNIQUE (doc_id, replica_id, client_seq))
 replica_progress (doc_id, replica_id, user_id, last_client_seq,
                   PRIMARY KEY (doc_id, replica_id))
-snapshots        (doc_id, up_to_seq, format_version, state bytea, sha256, created_at,
+snapshots        (doc_id, up_to_seq, state bytea, created_at,
                   PRIMARY KEY (doc_id, up_to_seq))
 ```
 
-`log_floor`, `log_epoch`, `user_id` and `snapshots` will be added by the milestones that use them.
+The draft gave snapshots a format version and a SHA-256 column. Both were dropped in M8: the bytes carry their own version and a CRC-32, and comparing states needs no stored hash.
 
 **Transaction for a batch** (implemented in `OperationLog.append`):
 
@@ -415,11 +415,15 @@ The last row is the honest limit of "PostgreSQL is the source of truth". With as
 
 ### 5.1 Client state
 
-Stored in IndexedDB since M6: the **outbox** of unacknowledged operations. After a page load the client reads the whole log from cursor 0 and then reapplies the outbox, so reloading needs the server.
+Stored in IndexedDB: the **outbox** of unacknowledged operations (since M6), and a **copy** of the document with its cursor and epoch (since M8).
 
 The first draft wrote each operation to the outbox *before* sending it. That adds the latency of a disk write to every keystroke and protects nothing: whichever of the two fails, the other still has the operation. The client now does both at once. What matters is the order *within* the outbox, since a missing operation blocks all later ones of its replica. IndexedDB runs writes to one store in order, so a crash can lose only the newest entries.
 
-To be added in M8: the replica snapshot and its cursor (highest contiguous `server_seq` applied), for opening a document without the server. The replica snapshot and its cursor are always written in one IndexedDB transaction; a cursor newer than its state would skip operations silently.
+**The copy** lets a page open the document, and accept edits, while the server is unreachable. State, cursor and epoch are one IndexedDB record, since a cursor newer than its state would skip operations silently. It is written at most every 2 seconds, and **only while nothing is pending**. Only then is the replica exactly the server's state at the cursor. A copy with unconfirmed text in it would show that text after a reload even if the server never stored it.
+
+That rule has a consequence that random testing found. The copy can be older than some outbox entries: an edit typed after more text arrived may refer to characters the copy lacks. Reopening the page first treated this as fatal. It is not: those characters come with the catch-up, so such entries wait in the replica until then. Only if any are still waiting at `ready` has the server lost what they refer to. Own entries are allowed to wait without limit, since a cap would drop them after a long offline session.
+
+The application itself still has to load. Without a service worker, opening a page while the web server is down fails before any of this runs. In development and in the tests the editor is served separately from the API, so only the API is down.
 
 ### 5.2 Reconnection
 
@@ -435,7 +439,7 @@ To be added in M8: the replica snapshot and its cursor (highest contiguous `serv
 
 Nothing is rebased or transformed. An operation written offline three days ago says "after `57@x`", and that still has exactly one meaning.
 
-Replacing local state with a snapshot is safe because the client's cursor is below the snapshot's position. The snapshot therefore contains everything the client had received from the server, and the outbox holds the rest.
+Replacing local state with a snapshot is safe because the client's cursor is below the snapshot's position. The snapshot therefore contains everything the client had received from the server, and the outbox holds the rest. The client keeps its replica ID and operation numbers, and shows the replacement to the editor as one change, so cursors elsewhere in the text stay where they are.
 
 ### 5.3 Replica identity is the dangerous part
 
@@ -487,24 +491,29 @@ Deduplication must outlive the log. Once rows are deleted, their unique index no
 
 ### 6.3 Procedure
 
+Implemented in M8 (`Compactor`), every 30 seconds on each instance:
+
 ```
-1. Trigger: more than 1,000 operations or 256 KB since the last snapshot (starting values, to tune)
-2. Take a per-document advisory lock; skip if another instance holds it
-3. Read head_seq = S from committed data
-4. Load the previous snapshot P, replay operations (P, S], encode
-5. Verify: decode the bytes and compare with the state just built
-6. INSERT the snapshot at S
-7. Separately, keeping a recent tail:
-   BEGIN; lock the document row; set log_floor = F, where F <= P; delete rows <= F; COMMIT
+1. Find documents with 1,000 or more operations since their newest snapshot
+2. Load the newest snapshot P and replay the log after it, up to some S
+3. Encode, then verify: decode the bytes and compare with the state just built
+4. INSERT the snapshot at S, ignoring a duplicate
+5. BEGIN; lock the document row; log_floor = F = min(P, S - 1,000);
+   delete rows <= F and snapshots older than P; COMMIT
 ```
+
+The draft also triggered on 256 KB and took an advisory lock so that only one instance compacts. Both were left out. Size is roughly proportional to operations at typing speed, and two instances compacting at once build the same snapshot: storing ignores the duplicate, and truncating twice is harmless. The cost is repeated work, which is the first thing to revisit with many instances.
+
+Because only rows that `P` covers are deleted, the retained tail has no effect unless it exceeds the snapshot interval. The measurements below confirm this.
 
 - **Boundary consistency.** Sequence numbers are contiguous and commit in order, so rows up to `S` are final the moment `S` is visible. Editing does not pause.
 - **Rebuild from the log, not live memory.** This exercises the recovery path continuously, so a replay bug shows up as a failed verification, not during an outage.
 - **Keep the last two snapshots** (`P` and `S`) and only delete rows covered by the older one. A corrupt latest snapshot can then still be rebuilt.
 - **Keep a recent tail** so that short disconnections receive a few operations and not a whole document.
-- **Race.** A client may be reading the log while rows are deleted. The catch-up read must confirm its first row is `cursor + 1` and otherwise fall back to the snapshot.
+- **Race.** A client may be reading the log while rows are deleted. Every read checks that its first row is `cursor + 1`, and if not, whether the floor has passed the cursor. The catch-up then starts over from the newest snapshot, and loading a document retries.
+- **Clients behind the floor** receive the newest snapshot that decodes, then the operations after it (protocol: the `snapshot` message).
 
-**Recovery:** load the latest valid snapshot, replay the rows after it, and check that they are contiguous up to `head_seq`.
+**Recovery:** load the newest snapshot that decodes, replay the rows after it, and check that they are contiguous up to `head_seq`. A damaged newest snapshot is skipped in favour of the older one, which still covers every deleted row.
 
 ### 6.4 "Append-only" and "compaction" are in tension
 
@@ -512,7 +521,7 @@ Requirement 6 asks for an append-only log and requirement 7 for less storage. St
 
 ### 6.5 Is 70% reduction realistic?
 
-One single-character operation costs about 246 bytes (measured in PostgreSQL 18 with 100,000 synthetic rows from 20 interleaved replicas, 9-byte payloads):
+Before M8, an estimate. One single-character operation costs about 246 bytes (measured in PostgreSQL 18 with 100,000 synthetic rows from 20 interleaved replicas, 9-byte payloads):
 
 | Part | Bytes per operation |
 |---|---|
@@ -530,6 +539,23 @@ So the number says more about retention and typing pattern than about engineerin
 > reduction = 1 − (snapshots + retained log + `replica_progress`) / (full log), including indexes, on a recorded workload, at a stated retention setting.
 
 Also note that `DELETE` does not shrink PostgreSQL files; it frees space for reuse. Measure after a vacuum and report both logical and on-disk sizes.
+
+**Measured in M8** (`StorageMeasurementTest`, PostgreSQL 18 on this machine). The workload is 10 people typing in turns, with a new replica for every page load. 85% of actions are single keystrokes at the cursor, 10% backspaces, 4% cursor jumps and 1% deletions of 5 to 50 characters. Every keystroke is one row, as in the browser. The same workload runs twice, without and with compaction every 1,000 operations, and must produce the same document. Sizes include indexes and TOAST.
+
+| Operations | Replicas | Visible characters | Full log | Compacted, after `VACUUM FULL` | Reduction |
+|---|---|---|---|---|---|
+| 20,000 | 64 | 9,631 | 4.96 MB | 0.40 MB | **91.9%** |
+| 100,000 | 323 | 51,273 | 24.6 MB | 0.84 MB | **96.6%** |
+
+Keeping 100 instead of 1,000 recent operations gave the same result, as section 6.3 predicts.
+
+What these numbers do not say:
+
+- **Plain `VACUUM` does not return the space.** Without `VACUUM FULL` the files were only 9% to 16% smaller, because deleted rows leave free space inside them. New rows reuse it, so the log stops growing, but the files only shrink after `VACUUM FULL` (which locks the tables) or a tool such as pg_repack.
+- **Small documents are not compacted at all.** Under 1,000 operations nothing changes, so the reduction is 0%.
+- **One workload.** Pasting large blocks gives fewer, larger rows and a smaller reduction.
+
+The unique index stays. Dropping it would save about 40% of the *remaining* log, which is now small, and it protects against a bug in duplicate detection.
 
 ## 7. Frontend design
 
@@ -678,6 +704,10 @@ M7 added two instances on one log with a real Redis. With polling turned off, a 
 
 With these tests all are caught, except the harmless one. The lesson repeats M5's: a system built to recover can pass convergence tests while it is failing, so tests must also check that recovery was not needed.
 
+M8 tests compaction from three sides. Random histories must load identically after any number of compactions, also while writers, two compactors and a reader race each other, and with a damaged newest snapshot. A server that compacts every 100 operations must serve clients that drop connections, a newcomer, and a client whose edits were based on operations since deleted. The browser tests compact every 50 operations throughout, and one checks that a returning browser really received a snapshot. In the client's random sessions the simulated server compacts too.
+
+I injected 16 bugs into the M8 code. Ten were caught at first. Five of the six survivors were real gaps, all in situations the tests never created: a remote edit arriving while one of ours was pending, two emoji sharing their first half, more than 10,000 edits waiting at once, a document due at exactly the interval, and a pending edit from a *new* page load that refers to lost text. All five are caught now. The sixth survivor removes the check that a new snapshot reads back correctly. That check can only fail if the snapshot code is broken, which its own tests and the shared vectors cover, so it stays as a safeguard that no test exercises.
+
 The full plan:
 
 | Scenario | Must show |
@@ -784,7 +814,7 @@ For production monitoring, compare a hash of replica state at equal `server_seq`
 | # | Decision | Recommendation |
 |---|---|---|
 | D1 | jqwik version, given its policy on AI coding agents from 1.10 | **Decided 2026-12-16: pin 1.9.3**, which predates the policy |
-| D2 | Truncate the log, or archive it | Truncate with a retained tail |
+| D2 | Truncate the log, or archive it | Truncate with a retained tail. **Implemented this way in M8**; say if history must be archived instead |
 | D3 | RGA or Fugue | RGA, with interleaving documented |
 | D4 | Editor component | **Decided 2026-12-17: CodeMirror 6**, as a view only |
 | D5 | Authentication | **Decided 2026-12-16: a minimal signed token** per user and document, without accounts |

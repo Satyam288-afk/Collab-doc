@@ -2,6 +2,7 @@ package collab.server.web;
 
 import collab.server.CollabProperties;
 import collab.server.auth.AccessTokens;
+import collab.server.log.Compactor;
 import collab.server.log.OperationLog;
 import collab.server.redis.RedisFanout;
 import collab.server.session.DocumentSessions;
@@ -28,6 +29,7 @@ import org.springframework.web.socket.server.standard.ServletServerContainerFact
 class WebSocketConfiguration {
 
     private static final Logger LOG = LoggerFactory.getLogger(WebSocketConfiguration.class);
+    private static final int COMPACTIONS_PER_ROUND = 20;
 
     /** Tomcat reserves this much for every connection, so larger pastes are split by the client. */
     private static final int MAX_MESSAGE_CHARS = 64 * 1024;
@@ -79,6 +81,27 @@ class WebSocketConfiguration {
     @Bean
     ScheduledExecutorService fanoutTimer() {
         return Executors.newSingleThreadScheduledExecutor(named("fanout-"));
+    }
+
+    @Bean
+    Compactor compactor(OperationLog log, CollabProperties properties) {
+        return new Compactor(log, properties.snapshotEvery(), properties.retainedOperations());
+    }
+
+    /** Compaction can take a while, so it has a thread of its own. */
+    @Bean
+    ScheduledExecutorService compactionTimer(Compactor compactor, CollabProperties properties) {
+        ScheduledExecutorService timer =
+                Executors.newSingleThreadScheduledExecutor(named("compaction-"));
+        long interval = properties.compactionInterval().toMillis();
+        timer.scheduleWithFixedDelay(() -> {
+            try {
+                compactor.compactDue(COMPACTIONS_PER_ROUND);
+            } catch (RuntimeException e) {
+                LOG.warn("Could not look for documents to compact", e);
+            }
+        }, interval, interval, TimeUnit.MILLISECONDS);
+        return timer;
     }
 
     @Bean

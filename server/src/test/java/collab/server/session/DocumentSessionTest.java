@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import collab.crdt.Replica;
 import collab.crdt.ReplicaId;
 import collab.server.log.ClientOperation;
+import collab.server.log.Compactor;
 import collab.server.log.OperationLog;
 import collab.server.log.TestDatabase;
 import collab.server.protocol.MessageCodec;
@@ -62,6 +63,7 @@ class DocumentSessionTest {
                     yield "ops " + from + "-" + (from + count - 1);
                 }
                 case "ready" -> "ready " + message.get("seq").asLong();
+                case "snapshot" -> "snapshot " + message.get("seq").asLong();
                 case "progress" -> "progress " + message.get("clientSeq").asLong();
                 default -> text;
             });
@@ -249,6 +251,23 @@ class DocumentSessionTest {
         reading.heard(document, 1, null);
         assertEquals(List.of("ready 0", "TRY_AGAIN"), reader.events);
         assertEquals(0, reading.openCount());
+    }
+
+    @Test
+    void clientsBehindTheFloorStartFromTheNewestSnapshot() {
+        DocumentSessions sessions = instance(log);
+        FakeClient writer = join(sessions, 0);
+        Compactor compactor = new Compactor(log, 3, 1);
+        for (String text : List.of("a", "b", "c", "d", "e", "f", "g")) {
+            sessions.submit(writer, document, type(text));
+            compactor.compact(document);
+        }
+        // Snapshots at 3 and 6; only what the older one covers is deleted.
+        assertEquals(3, log.floor(document));
+
+        assertEquals(List.of("snapshot 6", "ops 7-7", "ready 7"), join(sessions, 0).events);
+        assertEquals(List.of("snapshot 6", "ops 7-7", "ready 7"), join(sessions, 2).events);
+        assertEquals(List.of("ops 4-7", "ready 7"), join(sessions, 3).events);
     }
 
     @Test

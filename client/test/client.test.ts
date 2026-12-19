@@ -1,9 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { isInsidePair } from '../src/crdt/operation.ts';
+import { isInsidePair, type Insert } from '../src/crdt/operation.ts';
 import type { TextChange } from '../src/crdt/replica.ts';
-import { SyncClient, type SyncListener, type SyncStatus } from '../src/sync/client.ts';
+import {
+  difference,
+  SyncClient,
+  type SyncListener,
+  type SyncStatus,
+} from '../src/sync/client.ts';
 import { applyChanges, randomOffset } from './editing.ts';
-import { FakeServer, MemoryOutbox } from './fakeServer.ts';
+import { FakeServer, MemoryCopy, MemoryOutbox } from './fakeServer.ts';
 import { Random, randomSeed } from './random.ts';
 
 /** Stands in for the editor: it knows the document only from what the client reports. */
@@ -13,10 +18,15 @@ class Tab implements SyncListener {
   text = '';
   loads = 0;
 
-  constructor(server: FakeServer, readonly outbox = new MemoryOutbox()) {
+  constructor(
+    server: FakeServer,
+    readonly outbox = new MemoryOutbox(),
+    readonly copy = new MemoryCopy(),
+  ) {
     this.client = new SyncClient({
       token: 'token',
       outbox,
+      copy,
       listener: this,
       connect: server.connect,
     });
@@ -60,8 +70,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function openTab(outbox?: MemoryOutbox): Promise<Tab> {
-  const tab = new Tab(server, outbox);
+async function openTab(outbox?: MemoryOutbox, copy?: MemoryCopy): Promise<Tab> {
+  const tab = new Tab(server, outbox, copy);
   await tab.client.start();
   server.settle();
   return tab;
@@ -105,6 +115,7 @@ describe('editing', () => {
     expect(() => tab.type('x')).toThrow('not editable');
   });
 
+  // Deliberately large, and CI machines can be several times slower than a laptop.
   it('splits a huge paste and a fragmented deletion into messages the server accepts', async () => {
     const [a, b] = [await openTab(), await openTab()];
     a.type('\u0001👋"'.repeat(50_000));
@@ -120,7 +131,7 @@ describe('editing', () => {
     a.edit({ from: 0, to: a.text.length, insert: '' });
     server.settle();
     expect([a.text, b.text, server.replica.text()]).toEqual(['', '', '']);
-  });
+  }, 30_000);
 
   it('limits how much is in flight', async () => {
     const tab = await openTab();
@@ -312,6 +323,155 @@ describe('after closing the page', () => {
   });
 });
 
+describe('after the server compacted its log', () => {
+  it('starts from the snapshot, keeping unconfirmed edits and the place of the change', async () => {
+    const [a, b] = [await openTab(), await openTab()];
+    a.type('one two three');
+    server.settle();
+    server.sockets[0]!.drop();
+    b.edit({ from: 0, to: 3, insert: 'ONE' });
+    server.settle();
+    server.compact();
+    b.type('!');
+    server.settle();
+    server.compact();
+    a.edit({ from: 4, to: 7, insert: 'TWO' });
+    const changes: TextChange[][] = [];
+    const listen = a.onRemoteChanges.bind(a);
+    a.onRemoteChanges = (received) => {
+      changes.push([...received]);
+      listen(received);
+    };
+    await reconnect();
+    expect([a.text, b.text]).toEqual(['ONE TWO three!', 'ONE TWO three!']);
+    // One change around both edits, so that cursors elsewhere stay where they are.
+    expect(changes).toEqual([[{ from: 0, to: 13, insert: 'ONE TWO three!' }]]);
+    expect(a.client.status).toMatchObject({ connection: 'live', pending: 0 });
+  });
+
+  it('refuses a snapshot that is not ahead of what it has', async () => {
+    const tab = await openTab();
+    tab.type('x');
+    server.settle();
+    vi.spyOn(console, 'error').mockReturnValue();
+    server.send(server.current, { type: 'snapshot', seq: 1, data: '' });
+    server.settle();
+    expect(tab.client.status).toMatchObject({ problem: 'bug' });
+  });
+});
+
+describe('the copy on this device', () => {
+  it('is saved only while nothing is pending', async () => {
+    const [tab, other] = [await openTab(), await openTab()];
+    const socket = server.sockets[0]!;
+    tab.type('saved');
+    server.settle();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(tab.copy.copy).toMatchObject({ cursor: 1, epoch: 1 });
+
+    // Another edit arrives while ours is still on its way.
+    tab.type(' pending');
+    other.type('!');
+    server.step(server.sockets[1]!, 'server');
+    while (server.step(socket, 'client')) {
+      // Delivers the other edit only.
+    }
+    expect(tab.client.status.pending).toBe(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(tab.copy.copy!.cursor).toBe(1);
+
+    server.settle();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(tab.copy.copy!.cursor).toBe(3);
+    expect(tab.copy.saves).toBe(2);
+  });
+
+  it('opens with more waiting edits than any buffer limit', async () => {
+    const author = await openTab();
+    author.type('x');
+    server.settle();
+    await vi.advanceTimersByTimeAsync(2_000);
+    const copy = author.copy.copy!;
+    author.type('Y');
+    server.settle();
+    author.client.stop();
+
+    // Written after "Y" arrived, but the copy on this device is from before it.
+    // Each "z" follows the previous one, the first follows "Y". Built directly, because typing
+    // them through a replica would walk the whole document for every character.
+    const outbox = new MemoryOutbox();
+    const replica = 'cccccccc-0000-4000-8000-000000000000';
+    let origin = server.log.at(-1)!.operation as Insert;
+    for (let seq = 1; seq <= 10_001; seq++) {
+      const start = { counter: origin.start.counter + 1, replica };
+      const operation: Insert = { type: 'insert', start, origin: origin.start, text: 'z' };
+      outbox.entries.push({ replica, seq, operation });
+      origin = operation;
+    }
+    const reopened = await openTab(outbox, Object.assign(new MemoryCopy(), { copy }));
+    expect(reopened.client.status).toMatchObject({ connection: 'live', pending: 0 });
+    expect(reopened.text).toBe('xY' + 'z'.repeat(10_001));
+  });
+
+  it('opens the document without the server, and merges once it is back', async () => {
+    const outbox = new MemoryOutbox();
+    const copy = new MemoryCopy();
+    const first = await openTab(outbox, copy);
+    first.type('Hello');
+    server.settle();
+    await vi.advanceTimersByTimeAsync(2_000);
+    first.client.stop();
+    const other = await openTab();
+    other.type(' world');
+    server.settle();
+
+    const reopened = new Tab(server, outbox, copy);
+    await reopened.client.start();
+    expect(reopened.client.status).toMatchObject({ connection: 'connecting', editable: true });
+    expect(reopened.text).toBe('Hello');
+    reopened.edit({ from: 0, to: 0, insert: '> ' });
+    server.settle();
+    expect([reopened.text, other.text]).toEqual(['> Hello world', '> Hello world']);
+    expect(reopened.loads).toBe(1);
+  });
+
+  it('is ignored if unreadable, and replaced if the server lost its history', async () => {
+    const copy = new MemoryCopy();
+    copy.copy = { state: new Uint8Array([1, 2, 3]), cursor: 5, epoch: 1 };
+    vi.spyOn(console, 'warn').mockReturnValue();
+    const unreadable = await openTab(undefined, copy);
+    expect(unreadable.client.status).toMatchObject({ connection: 'live', editable: true });
+
+    unreadable.type('a');
+    server.settle();
+    await vi.advanceTimersByTimeAsync(2_000);
+    unreadable.client.stop();
+    server.restoreBackup(0);
+    const stale = await openTab(undefined, copy);
+    expect(stale.text).toBe('a');
+    await reconnect();
+    expect(stale.text).toBe('');
+    expect(stale.loads).toBe(2);
+  });
+});
+
+describe('difference', () => {
+  it('describes any edit as one change between whole characters', () => {
+    const random = new Random(randomSeed());
+    for (let i = 0; i < 5_000; i++) {
+      const before = random.text(8);
+      const after = random.next() < 0.1 ? before : random.text(8);
+      const changes = difference(before, after);
+      expect(applyChanges(before, changes)).toBe(after);
+      for (const { from, to, insert } of changes) {
+        expect([isInsidePair(before, from), isInsidePair(before, to)]).toEqual([false, false]);
+        expect(insert.isWellFormed()).toBe(true);
+      }
+      expect(changes.length).toBe(before === after ? 0 : 1);
+    }
+  });
+});
+
 describe('when the server restored a backup', () => {
   it('reloads, then resends edits that were not confirmed', async () => {
     const tab = await openTab();
@@ -347,6 +507,21 @@ describe('when the server restored a backup', () => {
     tab.type('again');
     server.settle();
     expect(server.replica.text()).toBe('kept again');
+  });
+
+  it('never sends an edit of a new page load that refers to text the server lost', async () => {
+    const outbox = new MemoryOutbox();
+    (await openTab(outbox)).type('lost');
+    server.settle();
+    const reloaded = await openTab(outbox);
+    server.current.drop();
+    reloaded.edit({ from: 4, to: 4, insert: '!' });
+    server.restoreBackup(0);
+    await reconnect();
+    await vi.advanceTimersByTimeAsync(1_000);
+    server.settle();
+    expect(reloaded.client.status).toMatchObject({ problem: 'refused', pending: 1 });
+    expect(server.log).toEqual([]);
   });
 
   it('stops if pending edits depend on lost text', async () => {
@@ -424,7 +599,7 @@ describe('problems that reconnecting cannot solve', () => {
 it('converges in random sessions with lost connections and closed pages', async () => {
   const seed = randomSeed();
   const random = new Random(seed);
-  const seen = { drops: 0, reloads: 0, offlineEdits: 0, duplicates: 0 };
+  const seen = { drops: 0, reloads: 0, offlineEdits: 0, duplicates: 0, compactions: 0, snapshots: 0 };
   for (let round = 0; round < 300; round++) {
     server = new FakeServer();
     const tabs = await Promise.all([0, 1, 2].map(() => openTab()));
@@ -445,9 +620,12 @@ it('converges in random sessions with lost connections and closed pages', async 
           random.pick(open).drop(1006, random.next() < 0.5);
           seen.drops++;
         }
+      } else if (action < 0.945) {
+        server.compact();
+        seen.compactions++;
       } else if (action < 0.95) {
         tab.client.stop();
-        tabs[i] = new Tab(server, tab.outbox);
+        tabs[i] = new Tab(server, tab.outbox, tab.copy);
         await tabs[i]!.client.start();
         seen.reloads++;
       } else {
@@ -470,10 +648,13 @@ it('converges in random sessions with lost connections and closed pages', async 
       tab.client.stop();
     }
     seen.duplicates += server.duplicates;
+    seen.snapshots += server.snapshotsSent;
   }
   // The test proves little if these situations stop occurring.
   expect(seen.drops).toBeGreaterThan(500);
-  expect(seen.reloads).toBeGreaterThan(200);
+  expect(seen.reloads).toBeGreaterThan(150);
   expect(seen.offlineEdits).toBeGreaterThan(500);
   expect(seen.duplicates).toBeGreaterThan(100);
+  expect(seen.snapshots).toBeGreaterThan(40);
+  expect(seen.compactions).toBeGreaterThan(150);
 }, 60_000);

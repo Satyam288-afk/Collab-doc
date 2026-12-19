@@ -1,7 +1,8 @@
 import type { ReplicaId } from '../src/crdt/operation.ts';
 import { Replica } from '../src/crdt/replica.ts';
+import { encodeSnapshot } from '../src/crdt/snapshot.ts';
 import type { Socket } from '../src/sync/client.ts';
-import type { OutboxStore } from '../src/sync/outbox.ts';
+import type { CopyStore, LocalCopy, OutboxStore } from '../src/sync/outbox.ts';
 import {
   decodeServerMessage,
   encodeOperations,
@@ -60,6 +61,10 @@ export class FakeServer {
   log: ClientOperation[] = [];
   epoch = 1;
   duplicates = 0;
+  snapshotsSent = 0;
+  /** Operations up to here are gone; clients behind it receive the newest snapshot. */
+  floor = 0;
+  snapshot: { seq: number; state: Uint8Array } | null = null;
   replica = new Replica(SERVER_REPLICA);
 
   readonly connect = (): FakeSocket => {
@@ -72,27 +77,45 @@ export class FakeServer {
     return this.sockets.at(-1)!;
   }
 
+  /** Snapshots the whole log and forgets what the previous snapshot covered, as the server does. */
+  compact(): void {
+    this.floor = this.snapshot?.seq ?? 0;
+    this.snapshot = { seq: this.log.length, state: encodeSnapshot(this.replica) };
+  }
+
   /** Loses everything after the first `kept` operations, like a restored backup. */
   restoreBackup(kept: number): void {
     const operations = this.log.slice(0, kept);
     this.log = [];
+    this.floor = 0;
+    this.snapshot = null;
     this.progress.clear();
     this.replica = new Replica(SERVER_REPLICA);
     this.epoch++;
-    operations.forEach((operation) => this.append(operation));
+    this.append(operations);
   }
 
-  append(entry: ClientOperation): boolean {
-    if (entry.seq !== (this.progress.get(entry.replica) ?? 0) + 1) {
-      return false;
+  /**
+   * Stores each entry that is next in line for its replica, and returns the others. All are
+   * applied together, since applying one at a time walks the document once each.
+   */
+  append(entries: readonly ClientOperation[]): ClientOperation[] {
+    const skipped: ClientOperation[] = [];
+    const accepted: ClientOperation[] = [];
+    for (const entry of entries) {
+      if (entry.seq === (this.progress.get(entry.replica) ?? 0) + 1) {
+        this.progress.set(entry.replica, entry.seq);
+        accepted.push(entry);
+      } else {
+        skipped.push(entry);
+      }
     }
-    const [result] = this.replica.receive([entry.operation]).results;
-    if (result === 'buffered') {
+    const { results } = this.replica.receive(accepted.map((entry) => entry.operation));
+    if (results.includes('buffered')) {
       throw new Error('a client referred to a character that the log does not have');
     }
-    this.progress.set(entry.replica, entry.seq);
-    this.log.push(entry);
-    return true;
+    this.log.push(...accepted);
+    return skipped;
   }
 
   /** Moves one thing on this connection. Returns false if there was nothing to move. */
@@ -138,7 +161,14 @@ export class FakeServer {
         socket.toClient.push({ close: 4409 });
         return;
       }
-      for (let from = cursor; from < this.log.length; from += 3) {
+      let from = cursor;
+      if (from < this.floor) {
+        const { seq, state } = this.snapshot!;
+        this.send(socket, { type: 'snapshot', seq, data: Buffer.from(state).toString('base64') });
+        this.snapshotsSent++;
+        from = seq;
+      }
+      for (; from < this.log.length; from += 3) {
         this.sendOperations(socket, from, this.log.slice(from, from + 3));
       }
       this.send(socket, { type: 'ready', seq: this.log.length, epoch: this.epoch });
@@ -157,7 +187,7 @@ export class FakeServer {
     const message = decodeServerMessage(JSON.stringify({ ...JSON.parse(data), from: 1 }));
     const entries = message.type === 'ops' ? message.operations : [];
     const before = this.log.length;
-    const skipped = entries.filter((entry) => !this.append(entry));
+    const skipped = this.append(entries);
     this.duplicates += skipped.length;
     const stored = this.log.slice(before);
     if (stored.length > 0) {
@@ -184,6 +214,20 @@ export class FakeServer {
 
   send(socket: FakeSocket, message: object): void {
     socket.toClient.push(JSON.stringify(message));
+  }
+}
+
+export class MemoryCopy implements CopyStore {
+  copy: LocalCopy | null = null;
+  saves = 0;
+
+  async load(): Promise<LocalCopy | null> {
+    return this.copy;
+  }
+
+  async save(copy: LocalCopy): Promise<void> {
+    this.copy = copy;
+    this.saves++;
   }
 }
 

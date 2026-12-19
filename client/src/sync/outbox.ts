@@ -17,6 +17,7 @@ interface Row extends ClientOperation {
 }
 
 const STORE = 'outbox';
+const COPIES = 'copies';
 const BY_SCOPE = 'scope';
 const BY_OPERATION = 'operation';
 
@@ -70,13 +71,58 @@ export class IndexedDbOutbox implements OutboxStore {
   }
 }
 
+/** The document as the server had it at `cursor`, so that it opens without the server. */
+export interface LocalCopy {
+  readonly state: Uint8Array;
+  readonly cursor: number;
+  readonly epoch: number;
+}
+
+export interface CopyStore {
+  load(): Promise<LocalCopy | null>;
+  /** Replaces the previous copy. State and position are always written together. */
+  save(copy: LocalCopy): Promise<void>;
+}
+
+export class IndexedDbCopy implements CopyStore {
+  private readonly scope: string;
+  private readonly database: Promise<IDBDatabase>;
+
+  /** @param scope the access token, as for the outbox */
+  constructor(scope: string, name = 'collab') {
+    this.scope = scope;
+    this.database = open(name);
+    this.database.catch(() => undefined);
+  }
+
+  async load(): Promise<LocalCopy | null> {
+    const store = (await this.database).transaction(COPIES).objectStore(COPIES);
+    return (await result<LocalCopy | undefined>(store.get(this.scope))) ?? null;
+  }
+
+  async save(copy: LocalCopy): Promise<void> {
+    const transaction = (await this.database).transaction(COPIES, 'readwrite');
+    transaction.objectStore(COPIES).put(copy, this.scope);
+    await committed(transaction);
+  }
+}
+
 function open(name: string): Promise<IDBDatabase> {
-  const request = indexedDB.open(name, 1);
-  request.onupgradeneeded = () => {
-    // The generated key records the order across replicas, which a later replica may depend on.
-    const store = request.result.createObjectStore(STORE, { autoIncrement: true });
-    store.createIndex(BY_SCOPE, 'scope');
-    store.createIndex(BY_OPERATION, ['scope', 'replica', 'seq'], { unique: true });
+  const request = indexedDB.open(name, 2);
+  request.onupgradeneeded = ({ oldVersion }) => {
+    if (oldVersion < 1) {
+      // The generated key records the order across replicas, which a later replica may depend on.
+      const store = request.result.createObjectStore(STORE, { autoIncrement: true });
+      store.createIndex(BY_SCOPE, 'scope');
+      store.createIndex(BY_OPERATION, ['scope', 'replica', 'seq'], { unique: true });
+    }
+    if (oldVersion < 2) {
+      request.result.createObjectStore(COPIES);
+    }
+  };
+  // An older page must let go, or a newer one could never upgrade the database.
+  request.onsuccess = () => {
+    request.result.onversionchange = () => request.result.close();
   };
   return result(request);
 }

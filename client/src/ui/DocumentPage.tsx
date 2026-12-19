@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { SyncClient, type Socket, type SyncStatus } from '../sync/client.ts';
-import { IndexedDbOutbox } from '../sync/outbox.ts';
+import { IndexedDbCopy, IndexedDbOutbox } from '../sync/outbox.ts';
 import { readTitle } from './api.ts';
 import { CollabEditor } from './editor.ts';
 import { ShareButton } from './ShareButton.tsx';
@@ -61,6 +61,7 @@ function openDocument(
   const client = new SyncClient({
     token,
     outbox: new IndexedDbOutbox(token),
+    copy: new IndexedDbCopy(token),
     connect: () => new WebSocket(`${location.origin.replace(/^http/, 'ws')}/ws`) as Socket,
     listener: {
       onLoad: (text) => editor.load(text),

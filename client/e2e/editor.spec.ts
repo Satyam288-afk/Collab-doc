@@ -1,7 +1,7 @@
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import { SyncClient, type Socket } from '../src/sync/client.ts';
 import { randomOffset } from '../test/editing.ts';
-import { MemoryOutbox } from '../test/fakeServer.ts';
+import { MemoryCopy, MemoryOutbox } from '../test/fakeServer.ts';
 import { Random, randomSeed } from '../test/random.ts';
 import { Backend, SECOND_EDITOR_URL, SECOND_SERVER_URL, SERVER_URL } from './backend.ts';
 
@@ -103,6 +103,38 @@ test('people on different server instances see each other type at once', async (
   expect(await expectSame(a, b)).toContain('Then one instance crashed.');
 });
 
+test('someone offline while the log was compacted catches up from a snapshot', async ({ browser }) => {
+  const token = await backend.createDocument();
+  const away = await openAs(browser, token);
+  const present = await openAs(browser, await backend.invite(token), SECOND_EDITOR_URL);
+  const received: string[] = [];
+  away.on('websocket', (socket) => socket.on('framereceived', ({ payload }) => {
+    received.push(String(payload));
+  }));
+  await editorOf(away).pressSequentially('Before. ');
+  await expectSame(away, present);
+
+  await backend.kill();
+  await away.keyboard.type('Offline. ');
+  await editorOf(present).click();
+  await present.keyboard.press('ControlOrMeta+End');
+  // Rows are deleted only once a second snapshot exists, so the typing comes in two bursts, each
+  // followed by several compaction rounds (every 200 ms).
+  for (let burst = 0; burst < 2; burst++) {
+    for (let i = 0; i < 2; i++) {
+      await present.keyboard.type('Forty characters typed one by one here. ');
+    }
+    await expect(statusOf(present)).toHaveText('Saved');
+    await present.waitForTimeout(1_000);
+  }
+  await backend.start();
+
+  const text = await expectSame(away, present);
+  expect(text).toContain('Offline. ');
+  expect(text.match(/Forty/g)).toHaveLength(4);
+  expect(received.some((frame) => frame.startsWith('{"type":"snapshot"'))).toBe(true);
+});
+
 test('the cursor stays with its text while someone else writes before it', async ({ browser }) => {
   const [a, b] = await openTwo(browser);
   await editorOf(a).pressSequentially('end');
@@ -120,6 +152,8 @@ test('writing continues while the server is down, even across a reload', async (
   const [a, b] = await openTwo(browser);
   await editorOf(a).pressSequentially('Together. ');
   await expectSame(a, b);
+  // The copy on this device is written at most every 2 seconds.
+  await a.waitForTimeout(2_500);
 
   await backend.kill();
   await expect(statusOf(a)).toHaveText('Offline. You can keep writing');
@@ -132,13 +166,17 @@ test('writing continues while the server is down, even across a reload', async (
   await expect(a.locator('.cm-content .fresh-ink')).toHaveText('From A. ');
 
   await a.reload();
-  await expect(statusOf(a)).toHaveText(
-    'Cannot reach the server. 8 changes kept on this device. Trying again…',
-  );
+  await expect(statusOf(a)).toHaveText('Offline. 8 changes kept on this device');
+  expect(await textOf(a)).toBe('Together. From A. ');
+  await editorOf(a).click();
+  await a.keyboard.press('ControlOrMeta+End');
+  await a.keyboard.type('Reloaded. ');
 
   await backend.start();
   const text = await expectSame(a, b);
-  expect(['Together. From A. From B. ', 'Together. From B. From A. ']).toContain(text);
+  expect(['Together. From A. Reloaded. From B. ', 'Together. From B. From A. Reloaded. ']).toContain(
+    text,
+  );
   await expect(b.locator('.cm-content .fresh-ink')).toHaveCount(0);
 });
 
@@ -215,6 +253,7 @@ test('20 writers on two instances, with lost connections and a crash, converge',
       const client = new SyncClient({
         token: await backend.invite(token),
         outbox: new MemoryOutbox(),
+        copy: new MemoryCopy(),
         listener: { onLoad() {}, onRemoteChanges() {}, onStatus() {} },
         // Like a load balancer that may send each reconnection to either instance.
         connect: () =>

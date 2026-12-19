@@ -156,7 +156,11 @@ public final class OperationLog {
                 accepted.get(accepted.size() - 1).serverSeq(), documentId);
     }
 
-    /** At most {@code limit} operations after {@code cursor}, in order. Takes no locks. */
+    /**
+     * At most {@code limit} operations after {@code cursor}, in order. Takes no locks.
+     *
+     * @throws LogTruncatedException if operations after {@code cursor} were deleted
+     */
     public List<LoggedOperation> readAfter(UUID documentId, long cursor, int limit) {
         List<LoggedOperation> operations = jdbc.query("""
                 SELECT server_seq, replica_id, client_seq, payload FROM operations
@@ -164,6 +168,11 @@ public final class OperationLog {
                 ORDER BY server_seq LIMIT ?
                 """,
                 (row, index) -> readOperation(documentId, row), documentId, cursor, limit);
+        boolean startsRight = !operations.isEmpty() && operations.get(0).serverSeq() == cursor + 1;
+        if (!startsRight && cursor < floor(documentId)) {
+            throw new LogTruncatedException(
+                    "document " + documentId + " has no operations after " + cursor + " any more");
+        }
         for (int i = 0; i < operations.size(); i++) {
             if (operations.get(i).serverSeq() != cursor + 1 + i) {
                 throw new CorruptLogException("document " + documentId + " has no operation "
@@ -179,6 +188,59 @@ public final class OperationLog {
                 .stream()
                 .findFirst()
                 .orElseThrow(() -> new DocumentNotFoundException(documentId));
+    }
+
+    /** Operations up to this number may have been deleted. */
+    public long floor(UUID documentId) {
+        return jdbc.queryForList("SELECT log_floor FROM documents WHERE id = ?", Long.class, documentId)
+                .stream()
+                .findFirst()
+                .orElseThrow(() -> new DocumentNotFoundException(documentId));
+    }
+
+    /** Snapshots that can replace the start of the log, newest first. */
+    public List<Snapshot> snapshots(UUID documentId) {
+        return jdbc.query("""
+                SELECT up_to_seq, state FROM snapshots WHERE doc_id = ? ORDER BY up_to_seq DESC
+                """,
+                (row, index) -> new Snapshot(row.getLong("up_to_seq"), row.getBytes("state")),
+                documentId);
+    }
+
+    /** Stores nothing if a snapshot at this position exists, since it must be the same. */
+    public void saveSnapshot(UUID documentId, Snapshot snapshot) {
+        jdbc.update("""
+                INSERT INTO snapshots (doc_id, up_to_seq, state) VALUES (?, ?, ?)
+                ON CONFLICT DO NOTHING
+                """, documentId, snapshot.upToSeq(), snapshot.state());
+    }
+
+    /**
+     * Deletes the operations up to {@code floor} and every snapshot older than {@code keepFrom}.
+     * The caller must have stored a snapshot at or after {@code floor}, and {@code keepFrom} must
+     * not be after it.
+     */
+    public void truncate(UUID documentId, long floor, long keepFrom) {
+        transaction.executeWithoutResult(status -> {
+            // Writers take this lock first too, so no append interleaves with the deletion.
+            lockHead(documentId);
+            jdbc.update("UPDATE documents SET log_floor = greatest(log_floor, ?) WHERE id = ?",
+                    floor, documentId);
+            jdbc.update("DELETE FROM operations WHERE doc_id = ? AND server_seq <= ?",
+                    documentId, floor);
+            jdbc.update("DELETE FROM snapshots WHERE doc_id = ? AND up_to_seq < ?",
+                    documentId, keepFrom);
+        });
+    }
+
+    /** Documents whose log has grown by at least {@code operations} since their newest snapshot. */
+    public List<UUID> needingSnapshots(long operations, int limit) {
+        return jdbc.queryForList("""
+                SELECT id FROM documents d
+                WHERE head_seq - coalesce(
+                    (SELECT max(up_to_seq) FROM snapshots s WHERE s.doc_id = d.id), 0) >= ?
+                LIMIT ?
+                """, UUID.class, operations, limit);
     }
 
     /** The current {@link #headSeq} of each document that exists. */

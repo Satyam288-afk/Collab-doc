@@ -40,7 +40,14 @@ export class Backend {
 
   async start(): Promise<void> {
     const port = new URL(this.url).port;
-    const child = spawn('java', ['-jar', JAR, `--server.port=${port}`], {
+    // Compacts far more often than in production, so that every test also crosses snapshots.
+    const settings = [
+      `--server.port=${port}`,
+      '--collab.snapshot-every=50',
+      '--collab.retained-operations=10',
+      '--collab.compaction-interval=200ms',
+    ];
+    const child = spawn('java', ['-jar', JAR, ...settings], {
       env: {
         ...process.env,
         COLLAB_TOKEN_SECRET: 'only-for-tests-and-at-least-32-bytes-long',

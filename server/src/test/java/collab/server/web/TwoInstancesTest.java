@@ -4,7 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import collab.server.log.TestDatabase;
+import collab.server.redis.RedisFanout;
 import collab.server.redis.TestRedis;
+import collab.server.session.Fanout;
 import com.zaxxer.hikari.HikariDataSource;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.pubsub.RedisPubSubAdapter;
@@ -59,6 +61,18 @@ class TwoInstancesTest {
         return instance;
     }
 
+    /**
+     * Instances connect to Redis in the background after starting. Anything published before then
+     * is lost, which only polling would make up for.
+     */
+    private static void awaitRedis(ConfigurableApplicationContext... instances)
+            throws InterruptedException {
+        for (ConfigurableApplicationContext instance : instances) {
+            RedisFanout fanout = (RedisFanout) instance.getBean(Fanout.class);
+            Backend.await("the instance is connected to Redis", fanout::isConnected);
+        }
+    }
+
     private ScriptedClient client(ConfigurableApplicationContext instance) {
         ScriptedClient client = new ScriptedClient(() -> Backend.port(instance),
                 Backend.TOKENS.issue(document), clients.size()).start();
@@ -107,6 +121,7 @@ class TwoInstancesTest {
     void liveEditsCrossInstancesThroughRedis() throws Exception {
         ConfigurableApplicationContext first = instance("1h");
         ConfigurableApplicationContext second = instance("1h");
+        awaitRedis(first, second);
         ScriptedClient writer = client(first);
         ScriptedClient otherWriter = client(second);
         ScriptedClient reader = client(second);

@@ -93,6 +93,7 @@ describe('received operations', () => {
  * combined changes, and splitting.
  */
 describe('random sessions', () => {
+  // Deliberately large, and CI machines can be several times slower than a laptop.
   it('describe every remote batch so that replaying it gives the new text', () => {
     const seed = randomSeed();
     const random = new Random(seed);
@@ -125,7 +126,7 @@ describe('random sessions', () => {
       others.forEach((elements) => expect(elements, `seed ${seed}`).toEqual(first));
     }
     expect(concurrentBatches).toBeGreaterThan(1_000);
-  });
+  }, 30_000);
 });
 
 describe('split', () => {

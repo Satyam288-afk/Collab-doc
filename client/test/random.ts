@@ -25,7 +25,8 @@ export class Random {
 
   /** Covers one to four UTF-8 bytes, surrogate pairs, combining marks and line breaks. */
   text(maxLength: number): string {
-    const alphabet = ['a', 'b', ' ', '\n', 'é', 'न', 'ि', '語', '👋', '𝒳'];
+    // 👋 and 😀 share their first UTF-16 unit, so an edit can change only the second.
+    const alphabet = ['a', 'b', ' ', '\n', 'é', 'न', 'ि', '語', '👋', '😀', '𝒳'];
     return Array.from({ length: 1 + this.below(maxLength) }, () => this.pick(alphabet)).join('');
   }
 
@@ -35,6 +36,7 @@ export class Random {
   }
 }
 
+/** Set SEED to replay a failure. */
 export function randomSeed(): number {
-  return Math.floor(Math.random() * 2 ** 32);
+  return process.env.SEED ? Number(process.env.SEED) : Math.floor(Math.random() * 2 ** 32);
 }
