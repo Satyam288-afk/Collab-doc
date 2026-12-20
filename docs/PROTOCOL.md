@@ -23,6 +23,7 @@ treat the rest as opaque. Put tokens in the URL fragment of a share link
 | `{"type":"hello","protocol":1,"token":"...","cursor":41,"epoch":1}` | Must come first. `cursor` is the last `seq` applied, or 0 |
 | `{"type":"ops","replicas":[...],"ops":[...]}` | New or resent operations, at most 1,000. Only after `ready` |
 | `{"type":"ping"}` | Send about every 15 seconds. After 45 silent seconds the server disconnects |
+| `{"type":"presence","name":"Asha","replica":"...","anchor":[12,"..."],"head":null}` | Where your selection is. Each end is named by the character to its left as `[counter, replica]`, or null at the start. `replica` is your current replica. At most every 200 ms; repeat every 10 seconds. The server drops presence sent less than 50 ms after the previous one |
 
 ## Server to client
 
@@ -33,6 +34,8 @@ treat the rest as opaque. Put tokens in the URL fragment of a share link
 | `{"type":"ready","seq":57,"epoch":1}` | The client is up to date and now receives live operations |
 | `{"type":"progress","replica":"...","clientSeq":7}` | Operations 1 to 7 of that replica are stored. Sent when a submission held duplicates or skipped a number |
 | `{"type":"pong"}` | Reply to `ping` |
+| `{"type":"presence","session":"...","name":"Asha","replica":"...","anchor":...,"head":...}` | Someone's selection. `session` identifies one connection, so one person in two tabs appears twice. Hold it until the characters it names have arrived, and drop it after 30 seconds without news |
+| `{"type":"presence","session":"...","gone":true}` | That connection closed |
 
 ## Operations
 
@@ -65,7 +68,9 @@ Replica IDs are listed once per message in `replicas`; everywhere else a number 
 7. On `snapshot`, replace your state with it, keeping your replica ID and operation numbers, then
    apply your outbox again. Outbox entries may have to wait for characters in the operations that
    follow. If any are still waiting at `ready`, the server lost what they refer to.
-8. Keep at most a few thousand operations in flight. The server ends connections with 1013 when more
+8. Typing needs no presence message. On receiving an operation, move the cursor of every session
+   with that `replica` to the end of the inserted text, or to where the deleted text was.
+9. Keep at most a few thousand operations in flight. The server ends connections with 1013 when more
    than 20,000 are waiting for one document.
 
 ## Close codes

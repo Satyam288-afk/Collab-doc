@@ -135,6 +135,48 @@ test('someone offline while the log was compacted catches up from a snapshot', a
   expect(received.some((frame) => frame.startsWith('{"type":"snapshot"'))).toBe(true);
 });
 
+/** The text before the caret of `name` in its line, as another user's page draws it. */
+function textBeforeCaret(page: Page, name: string): Promise<string | null> {
+  return page.evaluate((wanted) => {
+    const label = [...document.querySelectorAll('.remote-name')].find((each) => each.textContent === wanted);
+    const caret = label?.parentElement;
+    const line = caret?.closest('.cm-line');
+    if (!caret || !line) {
+      return null;
+    }
+    const range = document.createRange();
+    range.setStart(line, 0);
+    range.setEndBefore(caret);
+    return range.toString();
+  }, name);
+}
+
+test('people see where the others are, also on another instance', async ({ browser }) => {
+  const token = await backend.createDocument();
+  const asha = await openAs(browser, token);
+  const ben = await openAs(browser, await backend.invite(token), SECOND_EDITOR_URL);
+  await asha.getByPlaceholder('Your name').fill('Asha');
+  await editorOf(asha).pressSequentially('Hello there');
+  await expectSame(asha, ben);
+
+  await editorOf(asha).click();
+  await asha.keyboard.press('ControlOrMeta+Home');
+  await asha.keyboard.press('ArrowRight');
+  await expect.poll(() => textBeforeCaret(ben, 'Asha')).toBe('H');
+
+  // Typing sends no presence; Ben's page moves Asha's caret along with her edit.
+  await asha.keyboard.type('ey');
+  await expect.poll(() => textBeforeCaret(ben, 'Asha')).toBe('Hey');
+  await asha.keyboard.down('Shift');
+  await asha.keyboard.press('ArrowRight');
+  await asha.keyboard.press('ArrowRight');
+  await asha.keyboard.up('Shift');
+  await expect(ben.locator('.remote-selection')).toHaveText('el');
+
+  await asha.close();
+  await expect(ben.locator('.remote-caret')).toHaveCount(0);
+});
+
 test('the cursor stays with its text while someone else writes before it', async ({ browser }) => {
   const [a, b] = await openTwo(browser);
   await editorOf(a).pressSequentially('end');

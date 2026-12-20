@@ -8,6 +8,8 @@ import collab.server.redis.RedisFanout;
 import collab.server.session.DocumentSessions;
 import collab.server.session.Fanout;
 import java.time.Clock;
+import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -20,9 +22,12 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.server.ServerHttpRequest;
+import org.springframework.web.socket.WebSocketExtension;
 import org.springframework.web.socket.config.annotation.EnableWebSocket;
 import org.springframework.web.socket.config.annotation.WebSocketConfigurer;
 import org.springframework.web.socket.server.standard.ServletServerContainerFactoryBean;
+import org.springframework.web.socket.server.support.DefaultHandshakeHandler;
 
 @Configuration
 @EnableWebSocket
@@ -66,6 +71,17 @@ class WebSocketConfiguration {
     @Bean
     ScheduledExecutorService timer() {
         return Executors.newSingleThreadScheduledExecutor(named("timer-"));
+    }
+
+    /** Accepts no WebSocket extension a client asks for, which turns compression off. */
+    private static final class WithoutExtensions extends DefaultHandshakeHandler {
+        @Override
+        protected List<WebSocketExtension> filterRequestedExtensions(
+                ServerHttpRequest request,
+                List<WebSocketExtension> requested,
+                List<WebSocketExtension> supported) {
+            return List.of();
+        }
     }
 
     private static ThreadFactory named(String prefix) {
@@ -120,7 +136,17 @@ class WebSocketConfiguration {
             CollabProperties properties) {
         DocumentSessions sessions = new DocumentSessions(log, fanout, sessionPool);
         if (fanout instanceof RedisFanout redis) {
-            redis.start(sessions::heard);
+            redis.start(new RedisFanout.Receiver() {
+                @Override
+                public void heard(UUID documentId, long to, String message) {
+                    sessions.heard(documentId, to, message);
+                }
+
+                @Override
+                public void heardPresence(UUID documentId, String session, String message) {
+                    sessions.heardPresence(documentId, session, message);
+                }
+            });
         }
         long interval = properties.headPollInterval().toMillis();
         fanoutTimer.scheduleWithFixedDelay(() -> {
@@ -152,6 +178,9 @@ class WebSocketConfiguration {
         return registry -> registry
                 .addHandler(new CollabWebSocketHandler(
                         sessions, tokens, properties, connectionPool, timer), "/ws")
+                .setHandshakeHandler(properties.compression()
+                        ? new DefaultHandshakeHandler()
+                        : new WithoutExtensions())
                 .setAllowedOrigins(properties.allowedOrigins().toArray(String[]::new));
     }
 }

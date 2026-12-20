@@ -88,6 +88,21 @@ public final class DocumentSessions {
         }
     }
 
+    public void presence(ClientConnection client, UUID documentId, String message) {
+        DocumentSession session = sessions.get(documentId);
+        if (session != null) {
+            session.presence(client, message);
+        }
+    }
+
+    /** Passes on what {@link Fanout#publishPresence} sent, if the document is open here. */
+    public void heardPresence(UUID documentId, String sessionId, String message) {
+        DocumentSession session = sessions.get(documentId);
+        if (session != null) {
+            session.heardPresence(sessionId, message);
+        }
+    }
+
     /** Passes on what {@link Fanout#publish} sent, if the document is open here. */
     public void heard(UUID documentId, long to, String message) {
         DocumentSession session = sessions.get(documentId);

@@ -10,7 +10,9 @@ import collab.server.session.CloseReason;
 import collab.server.session.DocumentSessions;
 import java.io.IOException;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
@@ -24,6 +26,7 @@ final class WebSocketConnection implements ClientConnection {
 
     private static final Logger LOG = LoggerFactory.getLogger(WebSocketConnection.class);
     private static final int MAX_CLOSE_REASON = 120;
+    private static final long MIN_PRESENCE_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
 
     private final WebSocketSession socket;
     private final DocumentSessions sessions;
@@ -33,6 +36,9 @@ final class WebSocketConnection implements ClientConnection {
     private final long maxUnreadChars;
     private final AtomicBoolean open = new AtomicBoolean(true);
     private final AtomicLong queuedChars = new AtomicLong();
+    private final String id = UUID.randomUUID().toString();
+    /** Only the container's thread for this connection reads and writes it. */
+    private long lastPresenceNanos;
     private volatile AccessGrant grant;
 
     /** @param outbound runs tasks in order; it blocks while this client reads slowly */
@@ -60,6 +66,8 @@ final class WebSocketConnection implements ClientConnection {
                 throw new ProtocolException("the first message must be hello");
             } else if (message instanceof ClientMessage.Submit submit) {
                 sessions.submit(this, grant.documentId(), submit.operations());
+            } else if (message instanceof ClientMessage.Presence presence) {
+                onPresence(presence);
             } else {
                 send(MessageCodec.pong());
             }
@@ -88,6 +96,15 @@ final class WebSocketConnection implements ClientConnection {
         });
     }
 
+    /** Clients send at most a few per second. More would only cost everyone bandwidth, so are dropped. */
+    private void onPresence(ClientMessage.Presence presence) {
+        long now = System.nanoTime();
+        if (now - lastPresenceNanos >= MIN_PRESENCE_INTERVAL_NANOS) {
+            lastPresenceNanos = now;
+            sessions.presence(this, grant.documentId(), MessageCodec.presence(id, presence));
+        }
+    }
+
     void onHelloTimeout() {
         if (grant == null) {
             close(CloseReason.UNAUTHORIZED, "no hello received");
@@ -104,6 +121,11 @@ final class WebSocketConnection implements ClientConnection {
     @Override
     public String userId() {
         return grant.userId();
+    }
+
+    @Override
+    public String id() {
+        return id;
     }
 
     @Override

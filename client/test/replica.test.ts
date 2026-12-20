@@ -173,3 +173,20 @@ describe('snapshots', () => {
     }
   });
 });
+
+describe('named positions', () => {
+  it('stay with their character, fall back left when it is deleted, and wait for unknown ones', () => {
+    const replica = new Replica(A);
+    replica.insertLocal(0, 'ab👋cd');
+    const positions = [0, 1, 4, 6].map((offset) => replica.positionAt(offset));
+    expect(positions[0]).toBeNull();
+    expect(replica.offsetsOf(positions)).toEqual([0, 1, 4, 6]);
+
+    replica.insertLocal(0, 'XY');
+    replica.deleteLocal(4, 6);
+    const unknown = { counter: 99, replica: B };
+    expect(replica.offsetsOf([...positions, unknown, positions[2]!])).toEqual([0, 3, 4, 6, undefined, 4]);
+    expect(replica.text()).toBe('XYabcd');
+    expect(() => replica.positionAt(7)).toThrow(RangeError);
+  });
+});

@@ -35,6 +35,7 @@ final class ScriptedClient {
     private final String token;
     private final Random random;
     private Replica replica = new Replica(ReplicaId.random());
+    private final List<String> presences = new ArrayList<>();
     private final List<ClientOperation> outbox = new ArrayList<>();
     private final List<String> violations = new ArrayList<>();
     private final List<Integer> closeCodes = new ArrayList<>();
@@ -109,6 +110,7 @@ final class ScriptedClient {
             case "snapshot" -> onSnapshot(message);
             case "progress" -> confirm(
                     ReplicaId.parse(message.get("replica").asString()), message.get("clientSeq").asLong());
+            case "presence" -> presences.add(text);
             default -> violations.add("unexpected " + text);
         }
     }
@@ -220,6 +222,16 @@ final class ScriptedClient {
 
     synchronized List<Element> elements() {
         return replica.elements();
+    }
+
+    synchronized List<String> presences() {
+        return List.copyOf(presences);
+    }
+
+    /** Sends where this client's cursor is, at the start of the document. */
+    synchronized void sendPresence(String name) {
+        socket.send("{\"type\":\"presence\",\"name\":\"" + name + "\",\"replica\":\""
+                + replica.id() + "\",\"anchor\":null,\"head\":null}");
     }
 
     synchronized List<String> violations() {

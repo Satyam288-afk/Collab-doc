@@ -26,6 +26,7 @@ public final class MessageCodec {
     public static final int PROTOCOL_VERSION = 1;
 
     private static final int MAX_OPERATIONS = 1_000;
+    private static final int MAX_NAME = 40;
     private static final JsonMapper JSON = new JsonMapper();
 
     private MessageCodec() {
@@ -44,6 +45,7 @@ public final class MessageCodec {
                 }
                 case "ops" -> new ClientMessage.Submit(readOperations(message));
                 case "ping" -> new ClientMessage.Ping();
+                case "presence" -> readPresence(message);
                 default -> throw new IllegalArgumentException("unknown message type");
             };
         } catch (JacksonException e) {
@@ -92,6 +94,24 @@ public final class MessageCodec {
             }
             default -> throw new IllegalArgumentException("unknown operation type");
         }
+    }
+
+    private static ClientMessage.Presence readPresence(JsonNode message) {
+        String name = string(message, "name").strip();
+        require(name.length() <= MAX_NAME, "name is too long");
+        return new ClientMessage.Presence(name, ReplicaId.parse(string(message, "replica")),
+                position(message.get("anchor")), position(message.get("head")));
+    }
+
+    /** {@code [counter, "replica"]}, or null for the start of the document. */
+    private static ElementId position(JsonNode node) {
+        require(node != null, "selection end is missing");
+        if (node.isNull()) {
+            return null;
+        }
+        require(node.isArray() && node.size() == 2 && node.get(1).isString(),
+                "selection end must be [counter, replica]");
+        return new ElementId(number(node.get(0)), ReplicaId.parse(node.get(1).asString()));
     }
 
     private static ElementId elementId(JsonNode node, List<ReplicaId> replicas) {
@@ -212,6 +232,35 @@ public final class MessageCodec {
                 .put("replica", replica.toString())
                 .put("clientSeq", clientSeq)
                 .toString();
+    }
+
+    /** @param session identifies the connection, so that one person in two tabs shows twice */
+    public static String presence(String session, ClientMessage.Presence presence) {
+        ObjectNode message = JSON.createObjectNode()
+                .put("type", "presence")
+                .put("session", session)
+                .put("name", presence.name())
+                .put("replica", presence.replica().toString());
+        writePosition(message, "anchor", presence.anchor());
+        writePosition(message, "head", presence.head());
+        return message.toString();
+    }
+
+    private static void writePosition(ObjectNode message, String field, ElementId position) {
+        if (position == null) {
+            message.putNull(field);
+        } else {
+            message.putArray(field).add(position.counter()).add(position.replica().toString());
+        }
+    }
+
+    public static String presenceGone(String session) {
+        return JSON.createObjectNode()
+                .put("type", "presence").put("session", session).put("gone", true).toString();
+    }
+
+    public static boolean isPresenceGone(String message) {
+        return JSON.readTree(message).path("gone").asBoolean(false);
     }
 
     public static String pong() {

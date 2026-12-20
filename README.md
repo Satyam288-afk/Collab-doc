@@ -15,7 +15,7 @@ A real-time collaborative text editor built on a custom RGA CRDT. Work in progre
 | M6 Browser editor | Done |
 | M7 Several server instances, Redis | Done |
 | M8 Snapshots, log compaction, opening offline | Done; storage measured in [ARCHITECTURE.md](docs/ARCHITECTURE.md#65-is-70-reduction-realistic) |
-| M9 | Not started |
+| M9 Presence and load tests | Done; latency report in [ARCHITECTURE.md](docs/ARCHITECTURE.md#measured-in-m9) |
 
 The design, proofs, roadmap and open decisions are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -86,6 +86,15 @@ npm --prefix client run e2e
 ```
 
 To replay a failing property, copy the seed from its output into `@Property(seed = "...")`.
+
+To measure latency, start the server as above and run the load harness (about a minute per level):
+
+```bash
+npm --prefix client run load -- --editors 50,100,200
+```
+
+`--delay 40` adds 40 ms in each direction. The method and results are in section 8.4 of
+[ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 To repeat the storage measurement, which takes a few minutes:
 

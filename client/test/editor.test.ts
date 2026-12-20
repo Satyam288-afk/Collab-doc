@@ -12,20 +12,25 @@ const B = 'bbbbbbbb-0000-4000-8000-000000000000';
 let replica: Replica;
 let editor: CollabEditor;
 let edits: TextChange[][];
+let selections: [number, number][];
 
 beforeEach(() => {
   replica = new Replica(A);
   edits = [];
-  editor = new CollabEditor(document.body, (changes) => {
-    edits.push(changes);
-    for (const { from, to, insert } of changes.toReversed()) {
-      if (from < to) {
-        replica.deleteLocal(from, to);
+  selections = [];
+  editor = new CollabEditor(document.body, {
+    onSelection: (anchor, head) => selections.push([anchor, head]),
+    onEdit: (changes) => {
+      edits.push(changes);
+      for (const { from, to, insert } of changes.toReversed()) {
+        if (from < to) {
+          replica.deleteLocal(from, to);
+        }
+        if (insert !== '') {
+          replica.insertLocal(from, insert);
+        }
       }
-      if (insert !== '') {
-        replica.insertLocal(from, insert);
-      }
-    }
+    },
   });
   editor.setEditable(true);
 });
@@ -36,13 +41,44 @@ function shown(): string {
   return editor.view.state.doc.toString();
 }
 
+/** As a browser does, this leaves the cursor after the typed text. */
 function type(from: number, to: number, insert: string): void {
-  editor.view.dispatch({ changes: { from, to, insert }, userEvent: 'input.type' });
+  editor.view.dispatch({
+    changes: { from, to, insert },
+    selection: { anchor: from + insert.length },
+    userEvent: 'input.type',
+  });
 }
 
 function freshText(): string {
   return [...editor.view.dom.querySelectorAll('.fresh-ink')].map((e) => e.textContent).join('|');
 }
+
+it('reports moves of the selection that typing does not explain', () => {
+  type(0, 0, 'hello');
+  editor.applyRemote([{ from: 0, to: 0, insert: '> ' }]);
+  expect(selections).toEqual([]);
+  editor.view.dispatch({ selection: { anchor: 2, head: 4 } });
+  type(2, 4, 'X');
+  editor.view.dispatch({ selection: { anchor: 0, head: 3 } });
+  type(0, 3, '');
+  expect(selections).toEqual([[2, 4], [0, 3]]);
+});
+
+it('draws others\' carets and selections and keeps them in place as text changes', () => {
+  type(0, 0, 'hello world');
+  editor.showOthers([
+    { session: 'a', name: 'Asha', anchor: 6, head: 11 },
+    { session: 'b', name: '', anchor: 50, head: 50 },
+  ]);
+  const names = [...document.querySelectorAll('.remote-name')].map((label) => label.textContent);
+  expect(names).toEqual(['Asha', 'Someone']);
+  expect(document.querySelector('.remote-selection')!.textContent).toBe('world');
+  editor.applyRemote([{ from: 0, to: 0, insert: 'Oh, ' }]);
+  expect(document.querySelector('.remote-selection')!.textContent).toBe('world');
+  editor.showOthers([]);
+  expect(document.querySelectorAll('.remote-caret')).toHaveLength(0);
+});
 
 it('reports local edits and does not report remote ones', () => {
   type(0, 0, 'ab');

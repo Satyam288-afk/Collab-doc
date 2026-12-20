@@ -62,6 +62,8 @@ export class FakeServer {
   epoch = 1;
   duplicates = 0;
   snapshotsSent = 0;
+  /** Every presence message received, in order. */
+  readonly presences: { name: string; anchor: unknown; head: unknown }[] = [];
   /** Operations up to here are gone; clients behind it receive the newest snapshot. */
   floor = 0;
   snapshot: { seq: number; state: Uint8Array } | null = null;
@@ -175,6 +177,12 @@ export class FakeServer {
       socket.ready = true;
     } else if (message.type === 'ping') {
       this.send(socket, { type: 'pong' });
+    } else if (message.type === 'presence') {
+      const session = `s${this.sockets.indexOf(socket)}`;
+      this.presences.push(message);
+      this.sockets
+        .filter((each) => each !== socket && each.open && each.ready)
+        .forEach((each) => this.send(each, { ...message, session }));
     } else {
       this.store(socket, data);
     }

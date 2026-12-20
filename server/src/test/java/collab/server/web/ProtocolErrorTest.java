@@ -216,6 +216,22 @@ class ProtocolErrorTest {
     }
 
     @Test
+    void presenceFloodsAreThinnedOut() throws Exception {
+        Conversation sender = ready(token).expect("{\"type\":\"ready\"");
+        Conversation receiver = ready(token).expect("{\"type\":\"ready\"");
+        String presence = "{\"type\":\"presence\",\"name\":\"a\",\"replica\":\"" + A
+                + "\",\"anchor\":null,\"head\":null}";
+        for (int i = 0; i < 20; i++) {
+            sender.send(presence);
+        }
+        receiver.expect("{\"type\":\"presence\"");
+        TimeUnit.MILLISECONDS.sleep(500);
+        // Sending takes a few milliseconds, and at most one per 50 milliseconds passes.
+        assertTrue(receiver.events.size() < 5, receiver.events.toString());
+        sender.send("{\"type\":\"presence\",\"name\":5}").expect("closed 4400");
+    }
+
+    @Test
     void onlySomeoneWithAccessCanReadTheTitle() throws Exception {
         JsonNode created = new JsonMapper().readTree(post("", "{\"title\":\" Été \"}", "").body());
         String path = "/" + created.get("documentId").asString();

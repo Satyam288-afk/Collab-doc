@@ -17,4 +17,8 @@ public interface Fanout {
      *     receivers must read them from the log
      */
     void publish(UUID documentId, long to, String message);
+
+    /** Where someone's selection is, or that they left. Never stored, and losing it is harmless. */
+    default void publishPresence(UUID documentId, String session, String message) {
+    }
 }

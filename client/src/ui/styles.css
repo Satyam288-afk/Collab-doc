@@ -68,6 +68,26 @@ button:disabled {
   color: var(--rust);
 }
 
+/* Other people's selections */
+
+.remote-caret {
+  position: relative;
+  margin: 0 -1px;
+  border-left: 2px solid;
+  pointer-events: none;
+}
+
+.remote-name {
+  position: absolute;
+  bottom: 100%;
+  left: -2px;
+  padding: 0 0.3em;
+  border-radius: 3px 3px 3px 0;
+  color: var(--sheet);
+  font: 600 0.75rem/1.4 var(--ui-face);
+  white-space: nowrap;
+}
+
 /* Home */
 
 .home {
@@ -128,7 +148,7 @@ button:disabled {
 .document header {
   grid-row: 1;
   display: grid;
-  grid-template: 'title status share' / minmax(0, 1fr) auto auto;
+  grid-template: 'title name status share' / minmax(0, 1fr) auto auto auto;
   align-items: center;
   gap: 0.25rem 1.5rem;
   padding: 0.75rem clamp(1rem, 3vw, 2rem);
@@ -142,6 +162,34 @@ button:disabled {
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.name {
+  grid-area: name;
+}
+
+/* Visible only to screen readers: the placeholder says the same. */
+.name span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.name input {
+  width: 9rem;
+  padding: 0.25rem 0;
+  border: 0;
+  border-bottom: 1px solid var(--faded);
+  border-radius: 0;
+  background: none;
+  font-size: 0.9375rem;
+}
+
+.name input:focus {
+  outline: 0;
+  border-color: var(--fresh);
 }
 
 .status {
@@ -231,6 +279,6 @@ button:disabled {
 
 @media (max-width: 40rem) {
   .document header {
-    grid-template: 'title share' 'status status' / minmax(0, 1fr) auto;
+    grid-template: 'title share' 'name status' / minmax(0, 1fr) auto;
   }
 }
