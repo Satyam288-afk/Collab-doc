@@ -19,7 +19,20 @@ export type ServerMessage =
   /** The first `seq` operations of the log, in the format of `encodeSnapshot`. */
   | { readonly type: 'snapshot'; readonly seq: number; readonly state: Uint8Array }
   | { readonly type: 'progress'; readonly replica: ReplicaId; readonly clientSeq: number }
-  | { readonly type: 'pong' };
+  | { readonly type: 'pong' }
+  | ({ readonly type: 'presence'; readonly session: string } & (
+      | { readonly gone: true }
+      | ({ readonly gone?: undefined } & Presence)
+    ));
+
+/** Where someone's selection is. Each end is named by the character to its left, or null. */
+export interface Presence {
+  readonly name: string;
+  /** The author's current replica, whose edits also move this selection. */
+  readonly replica: ReplicaId;
+  readonly anchor: ElementId | null;
+  readonly head: ElementId | null;
+}
 
 /** A character ID as `[counter, index into the message's replica list]`. */
 type WireId = [number, number];
@@ -42,6 +55,17 @@ const PING = JSON.stringify({ type: 'ping' });
 
 export function encodeHello(token: string, cursor: number, epoch: number): string {
   return JSON.stringify({ type: 'hello', protocol: 1, token, cursor, epoch });
+}
+
+export function encodePresence({ name, replica, anchor, head }: Presence): string {
+  const position = (id: ElementId | null) => id && [id.counter, id.replica];
+  return JSON.stringify({
+    type: 'presence',
+    name,
+    replica,
+    anchor: position(anchor),
+    head: position(head),
+  });
 }
 
 export function encodePing(): string {
@@ -131,6 +155,25 @@ export function decodeServerMessage(text: string): ServerMessage {
       };
     case 'pong':
       return { type: 'pong' };
+    case 'presence': {
+      if (typeof message.session !== 'string') {
+        throw new Error('presence without a session');
+      }
+      if (message.gone === true) {
+        return { type: 'presence', session: message.session, gone: true };
+      }
+      if (typeof message.name !== 'string') {
+        throw new Error('presence without a name');
+      }
+      return {
+        type: 'presence',
+        session: message.session,
+        name: message.name,
+        replica: lookUp(0, [message.replica]),
+        anchor: position(message.anchor),
+        head: position(message.head),
+      };
+    }
     default:
       throw new Error(`unknown message type ${message.type}`);
   }
@@ -160,6 +203,16 @@ function fromBase64(text: unknown): Uint8Array {
     throw new Error('snapshot data must be a string');
   }
   return Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
+}
+
+function position(value: unknown): ElementId | null {
+  if (value === null) {
+    return null;
+  }
+  if (!Array.isArray(value) || value.length !== 2) {
+    throw new Error('a selection end must be [counter, replica] or null');
+  }
+  return { counter: whole(value[0]), replica: lookUp(0, [value[1]]) };
 }
 
 function whole(value: unknown): number {

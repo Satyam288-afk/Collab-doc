@@ -8,8 +8,21 @@ import {
   Transaction,
   type Extension,
 } from '@codemirror/state';
-import { Decoration, EditorView, keymap, type DecorationSet } from '@codemirror/view';
+import {
+  Decoration,
+  EditorView,
+  WidgetType,
+  keymap,
+  type DecorationSet,
+} from '@codemirror/view';
 import type { TextChange } from '../crdt/replica.ts';
+import type { RemoteSelection } from '../sync/presence.ts';
+
+export interface EditorEvents {
+  onEdit(changes: TextChange[]): void;
+  /** The user moved the selection in a way that others cannot infer from their edits. */
+  onSelection(anchor: number, head: number): void;
+}
 
 /** Marks changes that did not come from this user, so that they are not sent back. */
 const remote = Annotation.define<true>();
@@ -21,10 +34,10 @@ const remote = Annotation.define<true>();
 export class CollabEditor {
   readonly view: EditorView;
   private readonly access = new Compartment();
-  private readonly onEdit: (changes: TextChange[]) => void;
+  private readonly events: EditorEvents;
 
-  constructor(parent: HTMLElement, onEdit: (changes: TextChange[]) => void) {
-    this.onEdit = onEdit;
+  constructor(parent: HTMLElement, events: EditorEvents) {
+    this.events = events;
     this.view = new EditorView({ parent, state: this.createState('', false) });
   }
 
@@ -59,6 +72,25 @@ export class CollabEditor {
     }
   }
 
+  /** Offsets refer to the current text; selections beyond its end are clamped. */
+  showOthers(selections: readonly RemoteSelection[]): void {
+    const length = this.view.state.doc.length;
+    const ranges = selections.flatMap(({ session, name, anchor, head }) => {
+      const color = colorOf(session);
+      const [from, to] = [Math.min(anchor, head, length), Math.min(Math.max(anchor, head), length)];
+      const caret = Decoration.widget({ widget: new Caret(name, color), side: 1 });
+      const highlight = Decoration.mark({
+        class: 'remote-selection',
+        attributes: { style: `background-color: ${color}2e` },
+      });
+      return [
+        ...(from < to ? [highlight.range(from, to)] : []),
+        caret.range(Math.min(head, length)),
+      ];
+    });
+    this.view.dispatch({ effects: setOthers.of(Decoration.set(ranges, true)) });
+  }
+
   destroy(): void {
     this.view.destroy();
   }
@@ -77,10 +109,22 @@ export class CollabEditor {
         EditorView.contentAttributes.of({ 'aria-label': 'Document text', spellcheck: 'true' }),
         EditorView.updateListener.of((update) => {
           update.transactions.forEach((transaction) => this.onTransaction(transaction));
+          this.reportSelection(update.transactions, update.state);
         }),
         freshInk,
+        others,
       ],
     });
+  }
+
+  /** After typing with an empty selection, others already move the cursor along with the edit. */
+  private reportSelection(transactions: readonly Transaction[], state: EditorState): void {
+    const local = transactions.filter((transaction) => !transaction.annotation(remote));
+    const moved = local.some((transaction) => transaction.selection || transaction.docChanged);
+    const typed = local.some((transaction) => transaction.docChanged) && state.selection.main.empty;
+    if (moved && !typed && !state.readOnly) {
+      this.events.onSelection(state.selection.main.anchor, state.selection.main.head);
+    }
   }
 
   private onTransaction(transaction: Transaction): void {
@@ -88,7 +132,7 @@ export class CollabEditor {
       return;
     }
     const changes = wholeCharacterChanges(transaction);
-    this.onEdit(changes);
+    this.events.onEdit(changes);
     if (changes.some(({ insert }) => insert.includes('�'))) {
       this.replaceBrokenCharacters();
     }
@@ -136,6 +180,62 @@ export function wholeCharacterChanges(transaction: Transaction): TextChange[] {
   });
   return changes;
 }
+
+/** Distinct from the ink colours, which mean saved and unsaved text. */
+const COLORS = ['#c2410c', '#0f766e', '#7e22ce', '#be185d', '#4d7c0f', '#a16207'];
+
+function colorOf(session: string): string {
+  let hash = 0;
+  for (const char of session) {
+    hash = (hash * 31 + char.charCodeAt(0)) | 0;
+  }
+  return COLORS[Math.abs(hash) % COLORS.length]!;
+}
+
+class Caret extends WidgetType {
+  constructor(
+    private readonly name: string,
+    private readonly color: string,
+  ) {
+    super();
+  }
+
+  override eq(other: Caret): boolean {
+    return other.name === this.name && other.color === this.color;
+  }
+
+  toDOM(): HTMLElement {
+    const caret = document.createElement('span');
+    caret.className = 'remote-caret';
+    caret.style.borderColor = this.color;
+    const label = caret.appendChild(document.createElement('span'));
+    label.className = 'remote-name';
+    label.style.backgroundColor = this.color;
+    label.textContent = this.name || 'Someone';
+    return caret;
+  }
+
+  override ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+const setOthers = StateEffect.define<DecorationSet>();
+
+/** Mapped through every change, so that carets stay put between updates of their positions. */
+const others = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, transaction) {
+    let next = value.map(transaction.changes);
+    for (const effect of transaction.effects) {
+      if (effect.is(setOthers)) {
+        next = effect.value;
+      }
+    }
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
 
 const recordInk = StateEffect.define<boolean>();
 const dryInk = StateEffect.define<null>();

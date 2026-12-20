@@ -22,6 +22,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,6 +52,12 @@ final class DocumentSession {
     private record Submission(ClientConnection client, List<ClientOperation> operations) {
     }
 
+    private record Seen(String message, long atNanos) {
+    }
+
+    /** Clients send presence at least every 10 seconds, so anything older is someone gone. */
+    private static final long PRESENCE_LIFETIME_NANOS = TimeUnit.SECONDS.toNanos(30);
+
     private final UUID documentId;
     private final OperationLog log;
     private final Fanout fanout;
@@ -60,6 +67,8 @@ final class DocumentSession {
     private final AtomicInteger queued = new AtomicInteger();
 
     private final Set<ClientConnection> clients = new LinkedHashSet<>();
+    /** The latest presence of everyone here or elsewhere, for newcomers. Never stored. */
+    private final Map<String, Seen> presences = new LinkedHashMap<>();
     /** Every operation up to {@link #seq}, and nothing else. Null until the first client joins. */
     private Replica replica;
     private long seq;
@@ -96,6 +105,7 @@ final class DocumentSession {
                         sendSince(cursor, client);
                         client.send(MessageCodec.ready(seq, epoch));
                         clients.add(client);
+                        sendPresences(client);
                     } catch (LogTruncatedException e) {
                         // Compacted while it joined. Its next attempt starts from the snapshot.
                         client.close(CloseReason.TRY_AGAIN, "the document was compacted");
@@ -109,9 +119,47 @@ final class DocumentSession {
     void leave(ClientConnection client) {
         mailbox.execute(() -> {
             if (clients.remove(client)) {
+                if (presences.remove(client.id()) != null) {
+                    String gone = MessageCodec.presenceGone(client.id());
+                    clients.forEach(each -> each.send(gone));
+                    fanout.publishPresence(documentId, client.id(), gone);
+                }
                 closeIfEmpty();
             }
         });
+    }
+
+    /** @param message as made by {@link MessageCodec#presence}, with the client's ID */
+    void presence(ClientConnection from, String message) {
+        mailbox.execute(() -> {
+            if (closed || !clients.contains(from)) {
+                return;
+            }
+            presences.put(from.id(), new Seen(message, System.nanoTime()));
+            clients.stream().filter(client -> client != from).forEach(client -> client.send(message));
+            fanout.publishPresence(documentId, from.id(), message);
+        });
+    }
+
+    /** Presence that any instance published, this one included. */
+    void heardPresence(String session, String message) {
+        mailbox.execute(() -> {
+            if (closed || clients.stream().anyMatch(client -> client.id().equals(session))) {
+                return;
+            }
+            if (MessageCodec.isPresenceGone(message)) {
+                presences.remove(session);
+            } else {
+                presences.put(session, new Seen(message, System.nanoTime()));
+            }
+            clients.forEach(client -> client.send(message));
+        });
+    }
+
+    private void sendPresences(ClientConnection client) {
+        long now = System.nanoTime();
+        presences.values().removeIf(seen -> now - seen.atNanos() > PRESENCE_LIFETIME_NANOS);
+        presences.values().forEach(seen -> client.send(seen.message()));
     }
 
     void submit(ClientConnection client, List<ClientOperation> operations) {
@@ -183,7 +231,10 @@ final class DocumentSession {
             }
             deliver(missed);
             publish(deliver(result.appended()));
-            batch.forEach(submission -> answer(submission, result));
+            // Built once: per submission, it made each batch cost the square of its size.
+            Set<ClientOperation> appended = new HashSet<>();
+            result.appended().forEach(logged -> appended.add(logged.operation()));
+            batch.forEach(submission -> answer(submission, result, appended));
         });
     }
 
@@ -261,9 +312,8 @@ final class DocumentSession {
     }
 
     /** Tells the client about anything it sent that was not new, next in line and acceptable. */
-    private static void answer(Submission submission, AppendResult result) {
-        Set<ClientOperation> appended = new HashSet<>();
-        result.appended().forEach(logged -> appended.add(logged.operation()));
+    private static void answer(
+            Submission submission, AppendResult result, Set<ClientOperation> appended) {
         Set<ReplicaId> unanswered = new LinkedHashSet<>();
         for (ClientOperation operation : submission.operations()) {
             String refusal = result.refused().get(operation.replica());

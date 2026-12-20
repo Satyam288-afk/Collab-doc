@@ -24,17 +24,20 @@ import org.slf4j.LoggerFactory;
  * document. The price is that every instance receives every document's operations. Past a few
  * instances, a channel per document would be the first thing to change.
  *
- * <p>A message is {@code "<document> <to>\n<operations>"}; the operations may be empty.
+ * <p>A message is {@code "<document> <to>\n<operations>"}; the operations may be empty. Presence
+ * goes on a second channel as {@code "<document> <session>\n<message>"}.
  */
 public final class RedisFanout implements Fanout, AutoCloseable {
 
     /** Receives what any instance published, this one included. */
-    @FunctionalInterface
     public interface Receiver {
         void heard(UUID documentId, long to, String message);
+
+        void heardPresence(UUID documentId, String session, String message);
     }
 
     static final String CHANNEL = "collab:operations";
+    static final String PRESENCE_CHANNEL = "collab:presence";
     private static final Logger LOG = LoggerFactory.getLogger(RedisFanout.class);
     private static final Duration RETRY = Duration.ofSeconds(2);
 
@@ -71,10 +74,14 @@ public final class RedisFanout implements Fanout, AutoCloseable {
             connection.addListener(new RedisPubSubAdapter<>() {
                 @Override
                 public void message(String channel, String message) {
-                    receive(message, receiver);
+                    if (channel.equals(CHANNEL)) {
+                        receive(message, receiver);
+                    } else {
+                        receivePresence(message, receiver);
+                    }
                 }
             });
-            connection.sync().subscribe(CHANNEL);
+            connection.sync().subscribe(CHANNEL, PRESENCE_CHANNEL);
             subscriber = connection;
             publisher = client.connect();
             LOG.info("Connected to Redis");
@@ -105,16 +112,34 @@ public final class RedisFanout implements Fanout, AutoCloseable {
         }
     }
 
+    private static void receivePresence(String message, Receiver receiver) {
+        try {
+            int lineEnd = message.indexOf('\n');
+            String[] header = message.substring(0, lineEnd).split(" ");
+            receiver.heardPresence(UUID.fromString(header[0]), header[1], message.substring(lineEnd + 1));
+        } catch (RuntimeException e) {
+            LOG.warn("Ignoring a malformed presence message", e);
+        }
+    }
+
+    @Override
+    public void publishPresence(UUID documentId, String session, String message) {
+        send(PRESENCE_CHANNEL, documentId + " " + session + "\n" + message);
+    }
+
     /** Never waits: a slow or absent Redis must not slow down writing. */
     @Override
     public void publish(UUID documentId, long to, String message) {
+        send(CHANNEL, documentId + " " + to + "\n" + (message == null ? "" : message));
+    }
+
+    private void send(String channel, String payload) {
         StatefulRedisConnection<String, String> connection = publisher;
         if (connection == null) {
             return;
         }
-        String payload = documentId + " " + to + "\n" + (message == null ? "" : message);
         try {
-            connection.async().publish(CHANNEL, payload).exceptionally(e -> {
+            connection.async().publish(channel, payload).exceptionally(e -> {
                 LOG.debug("Could not publish to Redis", e);
                 return null;
             });

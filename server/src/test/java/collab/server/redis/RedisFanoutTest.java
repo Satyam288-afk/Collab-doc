@@ -42,9 +42,19 @@ class RedisFanoutTest {
 
     private RedisFanout connect(String url) {
         RedisFanout fanout = new RedisFanout(url, timer);
-        fanout.start((documentId, to, message) -> {
-            if (documentId.equals(document)) {
-                heard.add(to + " " + message);
+        fanout.start(new RedisFanout.Receiver() {
+            @Override
+            public void heard(UUID documentId, long to, String message) {
+                if (documentId.equals(document)) {
+                    heard.add(to + " " + message);
+                }
+            }
+
+            @Override
+            public void heardPresence(UUID documentId, String session, String message) {
+                if (documentId.equals(document)) {
+                    heard.add("presence " + session + " " + message);
+                }
             }
         });
         return fanout;
@@ -69,6 +79,15 @@ class RedisFanoutTest {
         try (RedisFanout fanout = connect(redis.url())) {
             assertEquals("7 {\"ops\":\"a\\nb\"}", publishUntilHeard(fanout, 7, "{\"ops\":\"a\\nb\"}"));
             assertEquals("8 null", publishUntilHeard(fanout, 8, null));
+        }
+    }
+
+    @Test
+    void carriesPresenceOnItsOwnChannel() throws Exception {
+        try (RedisFanout fanout = connect(redis.url())) {
+            publishUntilHeard(fanout, 1, null);
+            fanout.publishPresence(document, "s1", "{\"type\":\"presence\"}");
+            assertEquals("presence s1 {\"type\":\"presence\"}", heard.poll(10, TimeUnit.SECONDS));
         }
     }
 

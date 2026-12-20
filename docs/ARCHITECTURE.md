@@ -1,6 +1,6 @@
 # Collaborative text editor: architectural analysis
 
-Status, 2026-12-19: M0 to M8 are implemented (`crdt-core`, `conformance`, the `server` on one or more instances with log compaction, and the browser `client`). Everything else is a proposal.
+Status, 2026-12-20: M0 to M9 are implemented (`crdt-core`, `conformance`, the `server` on one or more instances with log compaction, the browser `client` with presence, and a load harness in `client/load`). Everything else is a proposal.
 
 Claims in this document carry one of four labels where the difference matters:
 
@@ -599,9 +599,16 @@ Other binding traps, and what the client does about them:
 
 ### 7.4 Cursors and presence
 
-- A cursor is anchored to an **element ID**, not an index, so it stays in place as others type. If that element is deleted, draw it at the nearest visible position to the left.
-- Presence is temporary. It goes through Redis but never PostgreSQL, is throttled to about 10 updates per second, and expires after about 30 seconds without a heartbeat.
-- Presence can arrive before the operation that created its anchor. Hold it until the anchor exists.
+Implemented in M9 (`PresenceBoard` in the client, presence in `DocumentSession`).
+
+- **Anchored to characters.** A cursor is anchored to an **element ID**, not an index, so it stays in place as others type. If that element is deleted, it is drawn at the nearest visible position to the left. A position is named by the character to its left, or by null at the start.
+- **Temporary.** Presence goes through Redis but never PostgreSQL. Each instance remembers the latest presence of everyone on a document, so that a newcomer sees the others at once. Clients send at most 5 updates per second and repeat the last every 10 seconds. A presence not heard from for 30 seconds is dropped, and leaving sends a `gone` message at once.
+- **Ahead of its text.** Presence can arrive before the operation that created its anchor, so it is held until the anchor exists.
+- **Typing sends no presence.** Every keystroke moves the cursor, so naively presence would double the traffic. Instead, receivers move an author's cursor to the end of each insert by that author's replica, or to where a delete was. A client sends presence only for moves that typing does not explain: clicks, arrow keys and selections.
+- **One person, several cursors.** Presence is keyed by connection, so two tabs show as two cursors.
+- **Names are not checked.** Anyone with a link can call themselves anything. Showing who really edited needs accounts, which are out of scope.
+
+A server drops presence that arrives less than 50 ms after the previous one from the same connection. A misbehaving client could otherwise make the server send its traffic to everyone.
 
 ### 7.5 Status shown to the user
 
@@ -763,6 +770,40 @@ Only the last is the "under 100 ms" target, and it must be quoted with its netwo
 
 Unbatched fan-out grows with the square of the editor count. A short batching window makes the frame count linear, for up to 25 ms of added latency. Payload bytes still grow quadratically. Build batching with a configurable window, then measure both settings.
 
+#### Measured in M9
+
+The harness is `client/load` (`npm run load`). Each virtual editor types 5 keystrokes per second on a fixed schedule, from a random phase, for a 10-second warm-up and 30 measured seconds. One server instance, PostgreSQL in Docker with `fsync` on, and the harness all ran on this machine (Apple M1, 8 cores, 8 GB). Over loopback, with WebSocket compression on:
+
+| Editors | p50 | p95 | p99 | Max | Samples |
+|---|---|---|---|---|---|
+| 50 | 4.9 ms | 10.9 ms | 45.7 ms | 101 ms | 147,000 |
+| 100 | 8.0 ms | 16.1 ms | 43.5 ms | 132 ms | 297,000 |
+| 200, three runs | 14.1 to 14.6 ms | 47.6 to 56.9 ms | 83.9 to 99.4 ms | 172 to 230 ms | 597,000 each |
+
+With 40 ms added in each direction, as for a server 80 ms away:
+
+| Editors | p50 | p95 | p99 | Max |
+|---|---|---|---|---|
+| 50 | 87.3 ms | 92.7 ms | 108 ms | 171 ms |
+| 200 | 99.4 ms | 148 ms | 181 ms | 274 ms |
+
+Every run converged: all observers and a fresh reader ended with identical text.
+
+What the numbers show:
+
+- **The target holds over loopback, up to 200 editors.** p95 stays under 100 ms, and even p99 does in all three runs at 200.
+- **A real network adds two trips** (to the server and on to the reader), which the system cannot remove. With 80 ms round trips, p95 at 200 editors is 148 ms. "Under 100 ms" is therefore a statement about the server's share, or about users close to it, not about the internet in general.
+- **Batching happens by itself.** Observers received 160 to 240 messages per second, not the 1,000 an unbatched design would send at 200 editors: operations that arrive during a commit share the next one (section 4.2). The batching window proposed above was therefore not built.
+- **Compression costs nothing measurable here.** Each message is compressed once per recipient, which the profile showed. Turning it off made latency no better (p95 at 200 editors: 67 ms off, 56 ms on, one run each), so it stays on.
+
+How the method changed, since the first numbers were wrong:
+
+- **The harness, not the server, was the limit at first.** In the first version every virtual editor was a full replica applying all edits. At 200 editors that is 200,000 applications per second on one laptop. Latency at 200 editors came out at 5 to 8 seconds, and the event-loop delay looked healthy, because a busy worker keeps its timers on time while socket data waits unread. Measuring how busy each worker was showed 97%, and doubling the workers made it worse. Those runs are discarded.
+- **Now 20 observers are real clients** (`SyncClient`), and all latency is measured on them. The other editors are light writers: they type at the same rate and read every message the server sends them, but do not apply other people's edits. The server sees the same connections and the same traffic. The busiest worker was then 21%, 42% and 77% busy at 50, 100 and 200 editors.
+- **A profile then found a step quadratic in the batch size** (the reply to each submission rebuilt a set of every stored operation). It was not the limit at these loads, and it is fixed.
+
+What they do not show: several server instances under load, a real network with loss or jitter, a larger machine, or documents of more than about 50,000 characters, where both client and server walk longer lists (section 3.9).
+
 ## 9. Roadmap
 
 Each milestone ends with passing tests and something you can explain.
@@ -778,7 +819,7 @@ Each milestone ends with passing tests and something you can explain.
 | M6 | TypeScript CRDT, sync client, editor | Vectors pass; two browsers edit live |
 | M7 | Redis and two instances | All Redis failure tests pass |
 | M8 | Offline, compaction | Offline-across-truncation test passes; storage measured |
-| M9 | Presence, load tests, tuning | Latency report at 50, 100 and 200 editors |
+| M9 | Presence, load tests, tuning | Latency report at 50, 100 and 200 editors. **Done 2026-12-20**, section 8.4 |
 
 The CRDT comes first because every later layer assumes it. Redis comes after the browser client because a single instance is already a useful system, and gaps are easier to debug when only one new thing can cause them.
 

@@ -9,6 +9,7 @@ import collab.server.log.ClientOperation;
 import collab.server.log.Compactor;
 import collab.server.log.OperationLog;
 import collab.server.log.TestDatabase;
+import collab.server.protocol.ClientMessage;
 import collab.server.protocol.MessageCodec;
 import com.zaxxer.hikari.HikariDataSource;
 import java.util.ArrayList;
@@ -38,11 +39,17 @@ class DocumentSessionTest {
     /** Records what it is sent, in a short form such as "ops 1-2", "ready 2" or "TRY_AGAIN". */
     private static final class FakeClient implements ClientConnection {
         final List<String> events = new ArrayList<>();
-        private boolean open = true;
+        final String id = UUID.randomUUID().toString();
+        boolean open = true;
 
         @Override
         public String userId() {
             return "user";
+        }
+
+        @Override
+        public String id() {
+            return id;
         }
 
         @Override
@@ -64,6 +71,10 @@ class DocumentSessionTest {
                 }
                 case "ready" -> "ready " + message.get("seq").asLong();
                 case "snapshot" -> "snapshot " + message.get("seq").asLong();
+                case "presence" -> message.has("gone")
+                        ? "gone " + message.get("session").asString()
+                        : "presence " + message.get("session").asString() + " "
+                                + message.get("name").asString();
                 case "progress" -> "progress " + message.get("clientSeq").asLong();
                 default -> text;
             });
@@ -268,6 +279,71 @@ class DocumentSessionTest {
         assertEquals(List.of("snapshot 6", "ops 7-7", "ready 7"), join(sessions, 0).events);
         assertEquals(List.of("snapshot 6", "ops 7-7", "ready 7"), join(sessions, 2).events);
         assertEquals(List.of("ops 4-7", "ready 7"), join(sessions, 3).events);
+    }
+
+    private static String presence(FakeClient from, String name) {
+        return MessageCodec.presence(from.id, new ClientMessage.Presence(
+                name, ReplicaId.random(), null, null));
+    }
+
+    @Test
+    void presenceReachesOthersAndNewcomersButNotTheSender() {
+        DocumentSessions sessions = instance(log);
+        FakeClient asha = join(sessions, 0);
+        FakeClient ben = join(sessions, 0);
+        sessions.presence(asha, document, presence(asha, "Asha"));
+        sessions.presence(asha, document, presence(asha, "Asha moved"));
+        assertEquals(List.of("ready 0"), asha.events);
+        assertEquals(List.of("ready 0", "presence " + asha.id + " Asha",
+                "presence " + asha.id + " Asha moved"), ben.events);
+
+        FakeClient late = join(sessions, 0);
+        assertEquals(List.of("ready 0", "presence " + asha.id + " Asha moved"), late.events);
+
+        asha.open = false;
+        sessions.leave(asha, document);
+        assertEquals("gone " + asha.id, ben.events.get(ben.events.size() - 1));
+        assertEquals(List.of("ready 0"), join(sessions, 0).events);
+    }
+
+    @Test
+    void presenceCrossesInstancesButNotBackToItsOwn() {
+        List<String> published = new ArrayList<>();
+        DocumentSessions here = new DocumentSessions(log, new Fanout() {
+            @Override
+            public void publish(UUID documentId, long to, String message) {
+            }
+
+            @Override
+            public void publishPresence(UUID documentId, String session, String message) {
+                published.add(session + " " + message);
+            }
+        }, Runnable::run);
+        DocumentSessions elsewhere = instance(log);
+        FakeClient asha = join(here, 0);
+        FakeClient ben = join(elsewhere, 0);
+        String message = presence(asha, "Asha");
+        here.presence(asha, document, message);
+        assertEquals(List.of(asha.id + " " + message), published);
+
+        elsewhere.heardPresence(document, asha.id, message);
+        here.heardPresence(document, asha.id, message);
+        assertEquals(List.of("ready 0", "presence " + asha.id + " Asha"), ben.events);
+        assertEquals(List.of("ready 0"), asha.events);
+
+        elsewhere.heardPresence(document, asha.id, MessageCodec.presenceGone(asha.id));
+        assertEquals(List.of("ready 0"), join(elsewhere, 0).events);
+        assertEquals("gone " + asha.id, ben.events.get(ben.events.size() - 1));
+    }
+
+    @Test
+    void presenceOfSomeoneWhoHasNotJoinedIsIgnored() {
+        DocumentSessions sessions = instance(log);
+        FakeClient member = join(sessions, 0);
+        FakeClient stranger = new FakeClient();
+        sessions.presence(stranger, document, presence(stranger, "Nobody"));
+        sessions.presence(member, UUID.randomUUID(), presence(member, "Elsewhere"));
+        assertEquals(List.of("ready 0"), member.events);
     }
 
     @Test

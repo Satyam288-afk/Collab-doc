@@ -5,6 +5,9 @@ public interface ClientConnection {
 
     String userId();
 
+    /** Unique to this connection, across all instances. */
+    String id();
+
     boolean isOpen();
 
     /** Queues a message without blocking. Closes the connection if too much is already queued. */

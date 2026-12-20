@@ -2,14 +2,17 @@ import { isInsidePair, split, type ReplicaId } from '../crdt/operation.ts';
 import { DEFAULT_MAX_PENDING, Replica, type TextChange } from '../crdt/replica.ts';
 import { decodeSnapshot, encodeSnapshot } from '../crdt/snapshot.ts';
 import type { CopyStore, LocalCopy, OutboxStore } from './outbox.ts';
+import { PresenceBoard, type RemoteSelection } from './presence.ts';
 import {
   decodeServerMessage,
   encodeHello,
   encodeOperations,
   encodePing,
+  encodePresence,
   MAX_DELETE_RANGES,
   MAX_INSERT_UNITS,
   type ClientOperation,
+  type Presence,
 } from './wire.ts';
 
 /**
@@ -31,10 +34,17 @@ export interface SyncStatus {
 }
 
 export interface SyncListener {
+  /** Someone else's selection appeared, moved or went away. */
+  onPresence?(): void;
   /** The whole document. Comes before the first edit, and again if the server lost history. */
   onLoad(text: string): void;
-  /** Offsets refer to the text before the call. */
-  onRemoteChanges(changes: readonly TextChange[]): void;
+  /**
+   * Offsets refer to the text before the call. Without this method, as in the load test, they
+   * are not computed at all.
+   */
+  onRemoteChanges?(changes: readonly TextChange[]): void;
+  /** Operations from the server's log, ours included, right after they were applied. */
+  onApplied?(entries: readonly ClientOperation[]): void;
   onStatus(status: SyncStatus): void;
 }
 
@@ -65,6 +75,9 @@ const MAX_RETRY_MS = 30_000;
 const MAX_IN_FLIGHT = 2_000;
 /** How often the local copy may be rewritten. Each time encodes the whole document. */
 const COPY_INTERVAL_MS = 2_000;
+/** Presence is sent at most this often, and repeated this often while nothing changes. */
+const PRESENCE_INTERVAL_MS = 200;
+const PRESENCE_HEARTBEAT_MS = 10_000;
 
 /**
  * Keeps one document in step with the server, following docs/PROTOCOL.md.
@@ -115,6 +128,12 @@ export class SyncClient {
   private storedHere = true;
   private copiedAt = 0;
   private copyTimer: ReturnType<typeof setTimeout> | undefined;
+
+  private readonly board = new PresenceBoard();
+  private ownPresence: Presence | null = null;
+  private presenceSentAt = 0;
+  private presenceTimer: ReturnType<typeof setTimeout> | undefined;
+  private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
   private failures = 0;
   private liveSince = 0;
@@ -171,6 +190,55 @@ export class SyncClient {
     this.disconnect();
     clearTimeout(this.retryTimer);
     clearTimeout(this.copyTimer);
+    clearTimeout(this.presenceTimer);
+    clearInterval(this.heartbeatTimer);
+  }
+
+  /**
+   * Tells others where this user's selection is. Offsets refer to the current text. Not needed
+   * after typing with an empty selection, since others move the cursor along with the edit.
+   */
+  setPresence(name: string, anchor: number, head: number): void {
+    if (!this.loaded) {
+      return;
+    }
+    this.ownPresence = {
+      name,
+      replica: this.replica.id,
+      anchor: this.replica.positionAt(anchor),
+      head: this.replica.positionAt(head),
+    };
+    this.sendPresenceSoon();
+  }
+
+  /** Everyone else's selection that can be shown now. */
+  remoteSelections(): RemoteSelection[] {
+    return this.board.resolve(this.replica);
+  }
+
+  private sendPresenceSoon(): void {
+    if (this.presenceTimer !== undefined) {
+      return;
+    }
+    const wait = Math.max(0, this.presenceSentAt + PRESENCE_INTERVAL_MS - Date.now());
+    this.presenceTimer = setTimeout(() => {
+      this.presenceTimer = undefined;
+      this.sendPresence();
+    }, wait);
+  }
+
+  private sendPresence(): void {
+    if (this.connection === 'live' && this.socket && this.ownPresence) {
+      this.socket.send(encodePresence(this.ownPresence));
+      this.presenceSentAt = Date.now();
+    }
+  }
+
+  private onHeartbeat(): void {
+    this.sendPresence();
+    if (this.board.expire(Date.now())) {
+      this.options.listener.onPresence?.();
+    }
   }
 
   get status(): SyncStatus {
@@ -192,8 +260,15 @@ export class SyncClient {
     return this.replica.text();
   }
 
-  /** Records a local edit. Offsets refer to the text before it, and changes must not overlap. */
-  edit(changes: readonly TextChange[]): void {
+  get replicaId(): ReplicaId {
+    return this.replica.id;
+  }
+
+  /**
+   * Records a local edit and returns the operations it became. Offsets refer to the text before
+   * it, and changes must not overlap.
+   */
+  edit(changes: readonly TextChange[]): readonly ClientOperation[] {
     if (!this.status.editable) {
       throw new Error('the document is not editable now');
     }
@@ -214,6 +289,7 @@ export class SyncClient {
     this.store(this.options.outbox.add(entries));
     this.sendWaiting();
     this.notify();
+    return entries;
   }
 
   /** Call when the network or the page becomes active again, to avoid waiting for a timer. */
@@ -265,6 +341,13 @@ export class SyncClient {
         this.onProgress(message.replica, message.clientSeq);
       } else if (message.type === 'snapshot') {
         this.onSnapshot(message.seq, message.state);
+      } else if (message.type === 'presence') {
+        if (message.gone) {
+          this.board.remove(message.session);
+        } else {
+          this.board.update(message.session, message, Date.now());
+        }
+        this.options.listener.onPresence?.();
       }
     } catch (error) {
       // The document may be half updated, so continuing could show or send something wrong.
@@ -282,7 +365,11 @@ export class SyncClient {
     // Our own operations come back in order, so the last one confirms all before it.
     this.confirm(new Map(entries.map(({ replica, seq }) => [replica, seq])));
     if (this.loaded && changes.length > 0) {
-      this.options.listener.onRemoteChanges(changes);
+      this.options.listener.onRemoteChanges?.(changes);
+    }
+    this.options.listener.onApplied?.(entries);
+    if (this.board.followEdits(entries)) {
+      this.options.listener.onPresence?.();
     }
     this.sendWaiting();
     this.notify();
@@ -293,7 +380,11 @@ export class SyncClient {
    *     the server's log, which always delivers what an operation refers to before it.
    */
   private apply(entries: readonly ClientOperation[], mayWait: boolean): TextChange[] {
-    const { results, changes } = this.replica.receive(entries.map((entry) => entry.operation));
+    const describe = this.loaded && this.options.listener.onRemoteChanges !== undefined;
+    const { results, changes } = this.replica.receive(
+      entries.map((entry) => entry.operation),
+      describe,
+    );
     if (results.includes('buffer-full') || (!mayWait && results.includes('buffered'))) {
       throw new Error('an operation refers to a character that was never sent');
     }
@@ -313,7 +404,7 @@ export class SyncClient {
     this.cursor = seq;
     this.apply(this.outbox, true);
     if (this.loaded) {
-      this.options.listener.onRemoteChanges(difference(before, this.replica.text()));
+      this.options.listener.onRemoteChanges?.(difference(before, this.replica.text()));
     }
     this.notify();
   }
@@ -338,6 +429,8 @@ export class SyncClient {
     }
     this.sendWaiting();
     this.notify();
+    this.heartbeatTimer ??= setInterval(() => this.onHeartbeat(), PRESENCE_HEARTBEAT_MS);
+    this.sendPresence();
   }
 
   private onProgress(replica: ReplicaId, clientSeq: number): void {
@@ -432,6 +525,8 @@ export class SyncClient {
 
   /** The new replica ID matters: the server may have forgotten numbers the old one already used. */
   private forgetServerState(): void {
+    this.board.clear();
+    this.ownPresence = null;
     this.replica = new Replica(crypto.randomUUID());
     this.nextSeq = 1;
     this.cursor = 0;

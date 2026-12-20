@@ -44,6 +44,8 @@ class Tab implements SyncListener {
     this.text = applyChanges(this.text, changes);
   }
 
+  onPresence(): void {}
+
   onStatus(status: SyncStatus): void {
     this.statuses.push(status);
   }
@@ -320,6 +322,80 @@ describe('after closing the page', () => {
 
     const unreadable = await openTab(outbox);
     expect(unreadable.client.status).toMatchObject({ storedHere: false, connection: 'live' });
+  });
+});
+
+describe('presence', () => {
+  it('is sent at most every 200 ms, on connecting, and every 10 seconds', async () => {
+    const [a, b] = [await openTab(), await openTab()];
+    a.type('hello');
+    server.settle();
+    a.client.setPresence('Asha', 1, 3);
+    a.client.setPresence('Asha', 2, 2);
+    await vi.advanceTimersByTimeAsync(0);
+    server.settle();
+    a.client.setPresence('Asha', 4, 4);
+    await vi.advanceTimersByTimeAsync(199);
+    server.settle();
+    expect(server.presences).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    server.settle();
+    expect(b.client.remoteSelections()).toEqual([{ session: 's0', name: 'Asha', anchor: 4, head: 4 }]);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    server.settle();
+    expect(server.presences).toHaveLength(3);
+    server.sockets[0]!.drop();
+    await reconnect();
+    expect(server.presences).toHaveLength(4);
+  });
+
+  it('follows the author\'s typing, tells the page, and lets silent people go', async () => {
+    const [a, b] = [await openTab(), await openTab()];
+    let updates = 0;
+    b.onPresence = () => updates++;
+    a.client.setPresence('Asha', 0, 0);
+    await vi.advanceTimersByTimeAsync(0);
+    server.settle();
+    a.type('typed');
+    server.settle();
+    expect(b.client.remoteSelections()).toEqual([{ session: 's0', name: 'Asha', anchor: 5, head: 5 }]);
+    expect(updates).toBe(2);
+
+    a.client.stop();
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      server.settle();
+    }
+    expect(b.client.remoteSelections()).toEqual([]);
+    expect(updates).toBe(3);
+  });
+
+  it('is not sent before the document has loaded, and is forgotten after a reset', async () => {
+    const tab = new Tab(server);
+    await tab.client.start();
+    tab.client.setPresence('Early', 0, 0);
+    server.settle();
+    expect(server.presences).toEqual([]);
+
+    const other = await openTab();
+    server.send(server.current, { type: 'presence', session: 'x', gone: true });
+    server.send(tab.client === other.client ? server.current : server.sockets[0]!, {
+      type: 'presence',
+      session: 'x',
+      name: 'X',
+      replica: 'cccccccc-0000-4000-8000-000000000000',
+      anchor: null,
+      head: null,
+    });
+    server.settle();
+    expect(tab.client.remoteSelections()).toHaveLength(1);
+    server.restoreBackup(0);
+    tab.type('!');
+    server.settle();
+    server.sockets[0]!.drop();
+    await reconnect();
+    expect(tab.client.remoteSelections()).toEqual([]);
   });
 });
 

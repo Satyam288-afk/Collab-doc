@@ -16,6 +16,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param retainedOperations how many recent operations are never deleted, so that clients that
  *     were away briefly catch up without a snapshot
  * @param compactionInterval how often each instance looks for documents to compact
+ * @param compression whether WebSocket messages may be compressed (permessage-deflate). Each
+ *     message is then compressed once per recipient, which costs CPU in proportion to fan-out
  * @param headPollInterval how often each open document is compared with the database, which is
  *     the longest a lost Redis message can delay an edit
  */
@@ -31,5 +33,6 @@ public record CollabProperties(
         @DefaultValue("1s") Duration headPollInterval,
         @DefaultValue("1000") long snapshotEvery,
         @DefaultValue("1000") long retainedOperations,
-        @DefaultValue("30s") Duration compactionInterval) {
+        @DefaultValue("30s") Duration compactionInterval,
+        @DefaultValue("true") boolean compression) {
 }

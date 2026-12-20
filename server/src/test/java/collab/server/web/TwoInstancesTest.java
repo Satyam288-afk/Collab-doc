@@ -151,6 +151,28 @@ class TwoInstancesTest {
     }
 
     @Test
+    void presenceCrossesInstancesAndReachesNewcomers() throws Exception {
+        ConfigurableApplicationContext first = instance("1h");
+        ConfigurableApplicationContext second = instance("1h");
+        awaitRedis(first, second);
+        ScriptedClient asha = client(first);
+        ScriptedClient ben = client(second);
+        awaitReady();
+        asha.sendPresence("Asha");
+        Backend.await("Ben sees Asha", () -> sees(ben, "\"name\":\"Asha\""));
+
+        ScriptedClient late = client(second);
+        awaitReady();
+        Backend.await("a newcomer sees Asha", () -> sees(late, "\"name\":\"Asha\""));
+        asha.stop();
+        Backend.await("Ben sees Asha leave", () -> sees(ben, "\"gone\":true"));
+    }
+
+    private static boolean sees(ScriptedClient client, String fragment) {
+        return client.presences().stream().anyMatch(presence -> presence.contains(fragment));
+    }
+
+    @Test
     void whileRedisIsCutOffPollingDeliversEditsAndRedisResumesAfterwards() throws Exception {
         ConfigurableApplicationContext first = instance("300ms");
         ConfigurableApplicationContext second = instance("300ms");

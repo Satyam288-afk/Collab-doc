@@ -1,5 +1,7 @@
 package collab.server.protocol;
 
+import collab.crdt.ElementId;
+import collab.crdt.ReplicaId;
 import collab.server.log.ClientOperation;
 import java.util.List;
 
@@ -14,5 +16,15 @@ public sealed interface ClientMessage {
     }
 
     record Ping() implements ClientMessage {
+    }
+
+    /**
+     * Where the sender's selection is. Each end is named by the character to its left, or is null
+     * at the start of the document, so that it stays in place while others type.
+     *
+     * @param replica the sender's current replica, whose edits also move this selection
+     */
+    record Presence(String name, ReplicaId replica, ElementId anchor, ElementId head)
+            implements ClientMessage {
     }
 }

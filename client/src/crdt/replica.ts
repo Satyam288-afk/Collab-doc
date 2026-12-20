@@ -120,11 +120,16 @@ export class Replica {
   /**
    * Applies remote operations. `changes` describes the combined effect on the visible text, in
    * order and without overlaps, with every offset relative to the text before this call.
+   *
+   * @param describe false if nobody needs `changes`, which saves a walk over the document
    */
-  receive(operations: readonly Operation[]): { results: ReceiveResult[]; changes: TextChange[] } {
+  receive(
+    operations: readonly Operation[],
+    describe = true,
+  ): { results: ReceiveResult[]; changes: TextChange[] } {
     const lengthBefore = new Map<Node, number>();
     const results = operations.map((operation) => this.receiveOne(operation, lengthBefore));
-    return { results, changes: this.describe(lengthBefore) };
+    return { results, changes: describe ? this.describe(lengthBefore) : [] };
   }
 
   private receiveOne(operation: Operation, lengthBefore: Map<Node, number>): ReceiveResult {
@@ -305,6 +310,40 @@ export class Replica {
         }
       });
     }
+  }
+
+  /**
+   * Names the position at `offset` by the visible character that ends there, or null at the start.
+   * The name stays valid while others edit, unlike the offset.
+   */
+  positionAt(offset: number): ElementId | null {
+    this.checkRange(offset, offset);
+    const node = offset === 0 ? null : this.visibleNodes(offset - 1, offset)[0]!;
+    return node && { counter: node.counter, replica: node.replica };
+  }
+
+  /**
+   * Where named positions are now, in one walk. A deleted character stands for the nearest visible
+   * position before it. Undefined for a character not received yet.
+   */
+  offsetsOf(positions: readonly (ElementId | null)[]): (number | undefined)[] {
+    const offsets: (number | undefined)[] = positions.map((position) =>
+      position === null ? 0 : undefined,
+    );
+    const wanted = new Map<string, number[]>();
+    positions.forEach((position, i) => {
+      if (position !== null) {
+        wanted.set(keyOf(position), [...(wanted.get(keyOf(position)) ?? []), i]);
+      }
+    });
+    let offset = 0;
+    for (let node = this.root.next; node && wanted.size > 0; node = node.next) {
+      offset += node.char.length;
+      const key = keyOf(node);
+      wanted.get(key)?.forEach((i) => (offsets[i] = offset));
+      wanted.delete(key);
+    }
+    return offsets;
   }
 
   private checkRange(from: number, to: number): void {
